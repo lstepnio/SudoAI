@@ -5,22 +5,33 @@ import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
+import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
+import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.dp
 import java.io.File
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
     private lateinit var store: Store
@@ -97,6 +108,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+        )
         pendingStop = savedInstanceState?.getBoolean("pending_stop") ?: false
         savedInstanceState?.let {
             title = it.getString("capture_title", "Meeting")
@@ -110,15 +125,12 @@ class MainActivity : ComponentActivity() {
         store.executor.execute { runCatching { recoverInterrupted() }.onFailure { showError(it) } }
         handleIntent(intent)
         setContent {
-            MaterialTheme(
-                colorScheme =
-                    darkColorScheme(
-                        primary = Color(0xFF89D8BF),
-                        secondary = Color(0xFFB5C6F0),
-                        background = Color(0xFF10191D),
-                        surface = Color(0xFF19272D),
-                    )
-            ) {
+            MaterialTheme(colorScheme = recorderColors()) {
+                val focus = LocalFocusManager.current
+                var history by rememberSaveable { mutableStateOf(false) }
+                var seenReceipt by rememberSaveable { mutableStateOf<String?>(null) }
+                var account by rememberSaveable { mutableStateOf(false) }
+                var editServer by rememberSaveable { mutableStateOf(false) }
                 var tick by remember { mutableIntStateOf(0) }
                 var server by remember { mutableStateOf(store.base) }
                 LaunchedEffect(Unit) {
@@ -143,15 +155,47 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 val active = CaptureService.active || pendingStart || pendingStop
-                val status = CaptureService.snapshot
-                val sessions = remember(tick, refresh) { store.visibleSessions() }
+                // Poll the foreground service while this screen is visible. Only read history on
+                // its tab.
+                val owner = remember(tick, refresh) { store.owner }
+                val rawStatus = CaptureService.snapshot
+                val status =
+                    if (
+                        CaptureService.snapshotOwner == owner &&
+                            CaptureService.snapshotServer == store.base ||
+                            rawStatus.startsWith("Capture could not start")
+                    )
+                        rawStatus
+                    else "Ready"
+                val receipt =
+                    CaptureService.lastSavedId.takeIf {
+                        owner != null && status.startsWith("Saved")
+                    }
+                LaunchedEffect(receipt) {
+                    if (receipt != null && receipt != seenReceipt) {
+                        seenReceipt = receipt
+                        history = true
+                        account = false
+                    }
+                }
+                var bookmarkNote by
+                    rememberSaveable(CaptureService.activeId, owner) { mutableStateOf("") }
+                val sources =
+                    listOfNotNull(
+                        "Phone microphone".takeIf { mic },
+                        "Omi microphone".takeIf { omi },
+                        "App audio".takeIf { playback },
+                        "Screen moments".takeIf { screen },
+                    )
+                LaunchedEffect(owner) { account = false }
+
                 if (confirmStart) {
                     AlertDialog(
                         onDismissRequest = { confirmStart = false },
                         title = { Text("Start recording?") },
                         text = {
                             Text(
-                                "Record \"${title.ifBlank { "Meeting" }}\" using the selected sources? Make sure everyone involved has consented."
+                                "Record \"${title.ifBlank { "Meeting" }}\" using ${sources.joinToString(", ")}? Make sure everyone involved has consented."
                             )
                         },
                         confirmButton = {
@@ -173,42 +217,76 @@ class MainActivity : ComponentActivity() {
                         },
                     )
                 }
-                Surface(Modifier.fillMaxSize()) {
-                    Column(
-                        Modifier.statusBarsPadding()
-                            .navigationBarsPadding()
-                            .verticalScroll(rememberScrollState())
-                            .padding(20.dp),
-                        verticalArrangement = Arrangement.spacedBy(14.dp),
-                    ) {
-                        Text("SudoAI", style = MaterialTheme.typography.headlineLarge)
-                        Text(
-                            "Your meeting memory",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
-                        Text(
-                            "Pixel pilot · Android 13+",
-                            style = MaterialTheme.typography.labelMedium,
-                        )
-                        Card {
-                            Column(
-                                Modifier.padding(16.dp),
-                                verticalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                Text(
-                                    if (store.owner == null) "Sign in to capture"
-                                    else
-                                        "Signed in: ${store.vault.get("name").orEmpty().ifBlank { store.owner.orEmpty() }}",
-                                    style = MaterialTheme.typography.titleMedium,
+                Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                    Column(Modifier.systemBarsPadding().imePadding()) {
+                        Row(
+                            Modifier.fillMaxWidth()
+                                .background(MaterialTheme.colorScheme.surface)
+                                .padding(horizontal = 20.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            RecordMark()
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                "SudoAI · Field Recorder",
+                                Modifier.weight(1f),
+                                style = MaterialTheme.typography.titleLarge,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            if (owner != null)
+                                TextButton(onClick = { account = !account }) {
+                                    Text(if (account) "Close account" else "Account")
+                                }
+                        }
+                        if (owner != null && !account) {
+                            TabRow(selectedTabIndex = if (history) 1 else 0) {
+                                Tab(
+                                    selected = !history,
+                                    onClick = { history = false },
+                                    text = { Text("Recorder") },
                                 )
-                                if (store.owner == null) {
-                                    OutlinedTextField(
-                                        server,
-                                        { server = it },
-                                        label = { Text("HTTPS server") },
-                                        singleLine = true,
-                                        modifier = Modifier.fillMaxWidth(),
+                                Tab(
+                                    selected = history,
+                                    onClick = { history = true },
+                                    text = { Text("Local history") },
+                                )
+                            }
+                        }
+                        key(owner, account, history) {
+                            val scroll = rememberScrollState()
+                            LaunchedEffect(message) { if (message.isNotBlank()) scroll.scrollTo(0) }
+                            Column(
+                                Modifier.weight(1f)
+                                    .fillMaxWidth()
+                                    .verticalScroll(scroll)
+                                    .padding(20.dp),
+                                verticalArrangement = Arrangement.spacedBy(14.dp),
+                            ) {
+                                if (message.isNotBlank()) {
+                                    Text(
+                                        message,
+                                        Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                                    )
+                                    if (message.startsWith("Required permissions denied")) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                startActivity(
+                                                    Intent(
+                                                        Settings
+                                                            .ACTION_APPLICATION_DETAILS_SETTINGS,
+                                                        Uri.parse("package:" + packageName),
+                                                    )
+                                                )
+                                            }
+                                        ) {
+                                            Text("Open app settings")
+                                        }
+                                    }
+                                }
+                                if (owner == null) {
+                                    PageTitle("Sign in to record")
+                                    Text(
+                                        "Record on this phone and find your meetings in your private library."
                                     )
                                     Button(
                                         onClick = {
@@ -216,297 +294,377 @@ class MainActivity : ComponentActivity() {
                                                     store.base = server
                                                     browser(store.authStart())
                                                 }
-                                                .onFailure { message = it.message.orEmpty() }
+                                                .onFailure(::showError)
                                         }
                                     ) {
                                         Text("Sign in with browser")
                                     }
-                                } else
-                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        OutlinedButton(onClick = { browser(store.base) }) {
-                                            Text("Open library")
-                                        }
-                                        TextButton(
-                                            enabled = !active,
-                                            onClick = {
-                                                store.vault.clear()
-                                                refresh++
-                                                message =
-                                                    "Sign-in forgotten locally. Remote token was not revoked."
-                                            },
-                                        ) {
-                                            Text("Forget local sign-in")
-                                        }
-                                        OutlinedButton(
-                                            enabled = !active,
-                                            onClick = { browser(store.authStart()) },
-                                        ) {
-                                            Text("Sign in again")
-                                        }
-                                        OutlinedButton(
-                                            enabled = !active,
-                                            onClick = {
-                                                store.executor.execute {
-                                                    runCatching { store.revoke() }
-                                                        .onSuccess {
-                                                            runOnUiThread {
-                                                                refresh++
-                                                                message = store.status
-                                                            }
-                                                        }
-                                                        .onFailure(::showError)
-                                                }
-                                            },
-                                        ) {
-                                            Text("Revoke sign-in")
-                                        }
+                                    TextButton(onClick = { editServer = !editServer }) {
+                                        Text("Service settings")
                                     }
-                                Text(store.status, style = MaterialTheme.typography.bodySmall)
-                            }
-                        }
-                        Card {
-                            Column(
-                                Modifier.padding(16.dp),
-                                verticalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                Text("Capture sources", style = MaterialTheme.typography.titleLarge)
-                                OutlinedTextField(
-                                    title,
-                                    { title = it },
-                                    label = { Text("Meeting title") },
-                                    enabled = !active,
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
-                                Source(
-                                    "Phone microphone",
-                                    "Room audio, including speakerphone when audible. Android can silence it during calls.",
-                                    mic,
-                                    !active,
-                                ) {
-                                    mic = it
-                                }
-                                Source(
-                                    "Omi via Bluetooth",
-                                    "Connect explicitly after Start. DevKit and CV1 Opus are negotiated.",
-                                    omi,
-                                    !active,
-                                ) {
-                                    omi = it
-                                }
-                                Source(
-                                    "Eligible app playback",
-                                    "Media and games only when the source app permits it. Calls and Teams remote audio are not available.",
-                                    playback,
-                                    !active,
-                                ) {
-                                    playback = it
-                                }
-                                Source(
-                                    "Screen moments + local OCR",
-                                    "System consent each session. Saves changed screen text and JPEG every 15 seconds. Protected screens may be blank.",
-                                    screen,
-                                    !active,
-                                ) {
-                                    screen = it
-                                }
-                                Text(
-                                    "Record only with the participants' consent. The app never places calls.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                )
-                                Button(
-                                    enabled =
-                                        !active &&
-                                            !confirmStart &&
-                                            store.owner != null &&
-                                            (mic || omi || playback || screen),
-                                    onClick = { confirmStart = true },
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) {
-                                    Text("Start session")
-                                }
-                                // Keep these controls in distinct, permanent slots. A stale Stop
-                                // tap
-                                // must never land on a Start button after state changes.
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Button(
-                                        enabled =
-                                            CaptureService.active &&
-                                                !pendingStop &&
-                                                pendingPause == null,
-                                        onClick = { command("pause") },
-                                    ) {
-                                        Text(if (status.startsWith("Paused")) "Resume" else "Pause")
+                                    if (editServer) {
+                                        OutlinedTextField(
+                                            server,
+                                            { server = it },
+                                            label = { Text("HTTPS service") },
+                                            singleLine = true,
+                                            modifier = Modifier.fillMaxWidth(),
+                                        )
+                                    }
+                                } else if (account) {
+                                    PageTitle("Your account")
+                                    Text(store.vault.get("name").orEmpty().ifBlank { owner })
+                                    Text(store.base)
+                                    Button(onClick = { browser(store.base) }) {
+                                        Text("Open meeting library")
                                     }
                                     OutlinedButton(
-                                        enabled = CaptureService.active && !pendingStop,
-                                        onClick = { command("bookmark") },
+                                        enabled = !active,
+                                        onClick = { browser(store.authStart()) },
                                     ) {
-                                        Text("Bookmark")
+                                        Text("Sign in again")
                                     }
-                                    Button(
-                                        enabled = CaptureService.active && !pendingStop,
-                                        onClick = { command("stop") },
+                                    TextButton(
+                                        enabled = !active,
+                                        onClick = {
+                                            store.executor.execute {
+                                                runCatching { store.revoke() }
+                                                    .onSuccess {
+                                                        runOnUiThread {
+                                                            refresh++
+                                                            message = store.status
+                                                        }
+                                                    }
+                                                    .onFailure(::showError)
+                                            }
+                                        },
                                     ) {
-                                        Text(if (pendingStop) "Stopping" else "Stop")
+                                        Text("Revoke sign-in")
                                     }
-                                }
-                                Text(if (pendingStart) "Starting session" else status)
-                                if (omi)
-                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        OutlinedButton(onClick = { command("connect") }) {
-                                            Text("Connect Omi")
-                                        }
-                                        OutlinedButton(onClick = { command("disconnect") }) {
-                                            Text("Disconnect")
-                                        }
+                                    TextButton(
+                                        enabled = !active,
+                                        onClick = {
+                                            store.vault.clear()
+                                            refresh++
+                                            message =
+                                                "Forgot sign-in on this phone. The server token is still valid."
+                                        },
+                                    ) {
+                                        Text("Forget local sign-in")
                                     }
-                            }
-                        }
-                        if (message.isNotEmpty())
-                            Text(message, color = MaterialTheme.colorScheme.primary)
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(
-                                enabled = store.owner != null,
-                                onClick = {
-                                    pick.launch(
-                                        arrayOf(
-                                            "audio/*",
-                                            "text/vtt",
-                                            "text/plain",
-                                            "application/octet-stream",
-                                        )
+                                } else if (history) {
+                                    val origin = store.base
+                                    val sessions by
+                                        produceState<List<LocalRecording>?>(
+                                            null,
+                                            owner,
+                                            origin,
+                                            refresh,
+                                        ) {
+                                            do {
+                                                value =
+                                                    withContext(Dispatchers.IO) {
+                                                        store.readHistory(owner, origin)
+                                                    }
+                                                delay(1500)
+                                            } while (true)
+                                        }
+                                    val uploaded = sessions.orEmpty().mapNotNull { it.uploadedId }
+                                    var remote by
+                                        remember(owner, origin, uploaded) {
+                                            mutableStateOf(emptyMap<String, String>())
+                                        }
+                                    LaunchedEffect(owner, origin, uploaded, refresh) {
+                                        do {
+                                            remote =
+                                                withContext(Dispatchers.IO) {
+                                                    runCatching {
+                                                            store.meetingStates(
+                                                                owner,
+                                                                origin,
+                                                                uploaded,
+                                                            )
+                                                        }
+                                                        .getOrDefault(emptyMap())
+                                                }
+                                            if ("processing" !in remote.values) break
+                                            delay(30_000)
+                                        } while (true)
+                                    }
+                                    PageTitle("Local history")
+                                    Text(
+                                        "New recordings upload automatically. You can hold a saved recording here."
                                     )
-                                },
-                            ) {
-                                Text("Import audio / VTT")
-                            }
-                            OutlinedButton(
-                                onClick = {
-                                    store.executor.execute {
-                                        runCatching { store.sync() }.onFailure(::showError)
-                                        runOnUiThread { refresh++ }
+                                    val offline =
+                                        getSystemService(ConnectivityManager::class.java)
+                                            .activeNetwork == null
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                pick.launch(
+                                                    arrayOf(
+                                                        "audio/*",
+                                                        "text/vtt",
+                                                        "text/plain",
+                                                        "application/octet-stream",
+                                                    )
+                                                )
+                                            }
+                                        ) {
+                                            Text("Import file")
+                                        }
+                                        OutlinedButton(
+                                            onClick = {
+                                                store.executor.execute {
+                                                    runCatching { store.sync() }
+                                                        .onFailure(::showError)
+                                                    runOnUiThread { refresh++ }
+                                                }
+                                            }
+                                        ) {
+                                            Text("Sync now")
+                                        }
                                     }
-                                }
-                            ) {
-                                Text("Sync now")
-                            }
-                        }
-                        Text("On this phone", style = MaterialTheme.typography.titleLarge)
-                        Text(
-                            "Held sessions stay on this phone until you choose Resume upload. New sessions upload automatically. Acknowledged payloads are removed. History is scoped to this account and server.",
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                        if (sessions.isEmpty()) Text("No local sessions yet")
-                        sessions.forEach { dir ->
-                            val m = runCatching { store.manifest(dir) }.getOrNull()
-                            if (m != null)
-                                Card {
-                                    Column(
-                                        Modifier.padding(14.dp),
-                                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                                    ) {
+                                    if (sessions?.isEmpty() == true)
                                         Text(
-                                            m.optString("title"),
+                                            "Recordings saved to this account on this phone appear here."
+                                        )
+                                    for (row in sessions.orEmpty()) key(row.dir.name) {
+                                        RecordingCard(
+                                            row,
+                                            row.dir.name == receipt,
+                                            remote[row.uploadedId],
+                                            status.takeIf {
+                                                CaptureService.activeId == row.dir.name
+                                            },
+                                            offline,
+                                            store.uploadingId == row.dir.name,
+                                            store.uploadIssues[row.dir.name],
+                                            onHold = {
+                                                store.controlExecutor.execute {
+                                                    runCatching { store.holdUpload(row.dir) }
+                                                        .onFailure(::showError)
+                                                    runOnUiThread { refresh++ }
+                                                }
+                                            },
+                                            onResume = {
+                                                store.executor.execute {
+                                                    runCatching {
+                                                            store.resumeUpload(row.dir)
+                                                            store.sync()
+                                                        }
+                                                        .onFailure(::showError)
+                                                    runOnUiThread { refresh++ }
+                                                }
+                                            },
+                                            onOpen = { store.meetingUrl(row.dir)?.let(::browser) },
+                                            onExport = { file ->
+                                                exportFile = file
+                                                export.launch(
+                                                    row.title +
+                                                        "-" +
+                                                        file.nameWithoutExtension +
+                                                        ".wav"
+                                                )
+                                            },
+                                            onSignIn =
+                                                if (active) null
+                                                else {
+                                                    { browser(store.authStart()) }
+                                                },
+                                        )
+                                    }
+                                } else {
+                                    val saving = pendingStop || status.startsWith("Saving")
+                                    val captureState =
+                                        when {
+                                            saving -> "Saving recording"
+                                            pendingStart -> "Starting recording"
+                                            status.startsWith("Paused") -> "Paused"
+                                            active -> "Recording"
+                                            else -> "New recording"
+                                        }
+                                    val clock =
+                                        if (
+                                            status.startsWith("Recording ·") ||
+                                                status.startsWith("Paused ·")
+                                        )
+                                            status.substringBefore('\n').substringAfter(" · ")
+                                        else "00:00"
+                                    val recordingTitle =
+                                        remember(CaptureService.activeId, owner, store.base) {
+                                            CaptureService.activeId
+                                                ?.takeIf {
+                                                    CaptureService.snapshotOwner == owner &&
+                                                        CaptureService.snapshotServer == store.base
+                                                }
+                                                ?.let { id ->
+                                                    runCatching {
+                                                            store
+                                                                .manifest(File(store.root, id))
+                                                                .getString("title")
+                                                        }
+                                                        .getOrNull()
+                                                }
+                                        }
+                                    RecorderDisplay(captureState, recordingTitle, clock)
+                                    if (!active) {
+                                        if (status != "Ready") {
+                                            StateLabel(status)
+                                            if (
+                                                status.startsWith("Saved") ||
+                                                    status.startsWith("Stopped")
+                                            ) {
+                                                TextButton(onClick = { history = true }) {
+                                                    Text("View in local history")
+                                                }
+                                            }
+                                        }
+                                        OutlinedTextField(
+                                            title,
+                                            { title = it },
+                                            label = { Text("Meeting title") },
+                                            singleLine = true,
+                                            modifier = Modifier.fillMaxWidth(),
+                                        )
+                                    }
+                                    // Starting always requires a separate confirmation, even after
+                                    // a repeated Stop tap.
+                                    if (active) {
+                                        Text(
+                                            "Capture sources",
+                                            Modifier.semantics { heading() },
                                             style = MaterialTheme.typography.titleMedium,
                                         )
-                                        Text(
-                                            m.optString("started_at"),
-                                            style = MaterialTheme.typography.bodySmall,
-                                        )
-                                        val bound =
-                                            m.optString("owner") == store.owner &&
-                                                m.optString("server") == store.base
-                                        val jobs =
-                                            dir.listFiles()?.count { it.extension == "job" } ?: 0
-                                        Text(
-                                            if (!bound) "Held for original account / server"
-                                            else if (m.optBoolean("deleted")) "Deleted at server"
-                                            else if (m.optBoolean("uploaded"))
-                                                "Uploaded · local payloads removed"
-                                            else if (m.optBoolean("upload_held"))
-                                                "Upload held on this phone · $jobs items retained"
-                                            else if (CaptureService.activeId == dir.name)
-                                                "Recording · $jobs uploads pending"
-                                            else
-                                                "$jobs uploads pending · ${m.optLong("duration_ms")/1000}s"
-                                        )
-                                        if (m.optBoolean("upload_held")) {
-                                            Text(
-                                                "Session: ${dir.name}",
-                                                style = MaterialTheme.typography.bodySmall,
+                                        if (
+                                            CaptureService.snapshotOwner == owner &&
+                                                CaptureService.snapshotServer == store.base
+                                        ) {
+                                            CaptureService.sourceReadings.forEach { row ->
+                                                AudioSourceRow(row.label, row.status, row.bars)
+                                            }
+                                            OutlinedTextField(
+                                                bookmarkNote,
+                                                { bookmarkNote = it.take(300) },
+                                                label = { Text("Bookmark note (optional)") },
+                                                singleLine = true,
+                                                modifier = Modifier.fillMaxWidth(),
                                             )
+                                            CaptureService.lastBookmark?.let {
+                                                Text(
+                                                    it,
+                                                    Modifier.semantics {
+                                                        liveRegion = LiveRegionMode.Polite
+                                                    },
+                                                )
+                                            }
                                         }
                                         if (
-                                            bound &&
-                                                m.optBoolean("closed") &&
-                                                !m.optBoolean("deleted") &&
-                                                !m.optBoolean("uploaded") &&
-                                                CaptureService.activeId != dir.name
+                                            status.lines().any {
+                                                it.startsWith("Omi microphone")
+                                            } || omi
                                         ) {
-                                            // Separate slots prevent a repeated Hold tap from
-                                            // becoming Resume.
-                                            Row(
-                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                            ) {
-                                                TextButton(
-                                                    enabled = !m.optBoolean("upload_held"),
-                                                    onClick = {
-                                                        store.executor.execute {
-                                                            runCatching { store.holdUpload(dir) }
-                                                                .onFailure(::showError)
-                                                            runOnUiThread { refresh++ }
-                                                        }
-                                                    },
-                                                ) {
-                                                    Text("Hold upload")
-                                                }
-                                                TextButton(
-                                                    enabled = m.optBoolean("upload_held"),
-                                                    onClick = {
-                                                        store.executor.execute {
-                                                            runCatching {
-                                                                    store.resumeUpload(dir)
-                                                                    store.sync()
-                                                                }
-                                                                .onFailure(::showError)
-                                                            runOnUiThread { refresh++ }
-                                                        }
-                                                    },
-                                                ) {
-                                                    Text("Resume upload")
-                                                }
+                                            OutlinedButton(onClick = { command("connect") }) {
+                                                Text("Connect Omi")
+                                            }
+                                            TextButton(onClick = { command("disconnect") }) {
+                                                Text("Disconnect Omi")
                                             }
                                         }
-                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                            store.meetingUrl(dir)?.let { url ->
-                                                TextButton(onClick = { browser(url) }) {
-                                                    Text("Open meeting")
-                                                }
+                                    } else {
+                                        Text(
+                                            "Capture sources",
+                                            Modifier.semantics { heading() },
+                                            style = MaterialTheme.typography.titleMedium,
+                                        )
+                                        OutlinedCard(Modifier.fillMaxWidth()) {
+                                            Source(
+                                                "Phone microphone",
+                                                "Room audio and audible speakerphone.",
+                                                mic,
+                                            ) {
+                                                mic = it
                                             }
-                                            val wav =
-                                                dir.listFiles()
-                                                    ?.filter {
-                                                        it.name.startsWith("200-") &&
-                                                            it.extension == "bin"
-                                                    }
-                                                    ?.sortedBy { it.name }
-                                                    ?.firstOrNull()
-                                            if (wav != null)
-                                                TextButton(
-                                                    onClick = {
-                                                        exportFile = wav
-                                                        export.launch(
-                                                            "${m.optString("title")}-${wav.nameWithoutExtension}.wav"
-                                                        )
-                                                    }
-                                                ) {
-                                                    Text("Export first chunk")
-                                                }
+                                            HorizontalDivider()
+                                            Source(
+                                                "Omi microphone",
+                                                "Connect a nearby Omi over Bluetooth.",
+                                                omi,
+                                            ) {
+                                                omi = it
+                                            }
+                                            HorizontalDivider()
+                                            Source(
+                                                "App audio",
+                                                "Media from supported apps. Call audio is unavailable.",
+                                                playback,
+                                            ) {
+                                                playback = it
+                                            }
+                                            HorizontalDivider()
+                                            Source(
+                                                "Screen moments",
+                                                "Save changed screen text and images. Android asks before sharing.",
+                                                screen,
+                                            ) {
+                                                screen = it
+                                            }
                                         }
                                     }
                                 }
+                                Spacer(Modifier.height(8.dp))
+                            }
                         }
-                        Spacer(Modifier.height(20.dp))
+                        if (owner != null && active && !account) {
+                            HorizontalDivider()
+                            FlowRow(
+                                Modifier.fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Button(
+                                    enabled =
+                                        CaptureService.active &&
+                                            !pendingStop &&
+                                            pendingPause == null,
+                                    onClick = { command("pause") },
+                                ) {
+                                    Text(if (status.startsWith("Paused")) "Resume" else "Pause")
+                                }
+                                OutlinedButton(
+                                    enabled = CaptureService.active && !pendingStop,
+                                    onClick = {
+                                        focus.clearFocus()
+                                        command("bookmark", bookmarkNote)
+                                        bookmarkNote = ""
+                                    },
+                                ) {
+                                    Text("Bookmark")
+                                }
+                                OutlinedButton(
+                                    enabled = CaptureService.active && !pendingStop,
+                                    onClick = { command("stop") },
+                                ) {
+                                    Text("Stop & save")
+                                }
+                            }
+                        }
+                        if (owner != null && !history && !account && !active) {
+                            HorizontalDivider()
+                            Button(
+                                enabled = sources.isNotEmpty() && !confirmStart,
+                                onClick = {
+                                    focus.clearFocus()
+                                    confirmStart = true
+                                },
+                                modifier =
+                                    Modifier.fillMaxWidth()
+                                        .padding(horizontal = 20.dp, vertical = 10.dp)
+                                        .heightIn(min = 48.dp),
+                            ) {
+                                Text("Start recording")
+                            }
+                        }
                     }
                 }
             }
@@ -518,15 +676,25 @@ class MainActivity : ComponentActivity() {
         name: String,
         description: String,
         checked: Boolean,
-        enabled: Boolean,
         onChange: (Boolean) -> Unit,
     ) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Checkbox(checked, onChange, enabled = enabled)
+        Row(
+            Modifier.fillMaxWidth()
+                .toggleable(checked, role = Role.Checkbox, onValueChange = onChange)
+                .heightIn(min = 56.dp)
+                .padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
             Column(Modifier.weight(1f)) {
                 Text(name, style = MaterialTheme.typography.titleSmall)
-                Text(description, style = MaterialTheme.typography.bodySmall)
+                Text(
+                    description,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
+            Checkbox(checked, onCheckedChange = null)
         }
     }
 
@@ -597,7 +765,7 @@ class MainActivity : ComponentActivity() {
         message = ""
     }
 
-    private fun command(action: String) {
+    private fun command(action: String, note: String? = null) {
         if (!CaptureService.active || pendingStop) return
         if (action == "stop") {
             pendingStop = true
@@ -608,7 +776,13 @@ class MainActivity : ComponentActivity() {
             if (pendingPause != null) return
             pendingPause = !CaptureService.snapshot.startsWith("Paused")
         }
-        runCatching { startService(Intent(this, CaptureService::class.java).setAction(action)) }
+        runCatching {
+                startService(
+                    Intent(this, CaptureService::class.java)
+                        .setAction(action)
+                        .putExtra("note", note)
+                )
+            }
             .onFailure {
                 if (action == "stop") pendingStop = false
                 if (action == "pause") pendingPause = null
@@ -719,7 +893,14 @@ class MainActivity : ComponentActivity() {
                 .onSuccess {
                     runOnUiThread {
                         refresh++
-                        message = "Import uploaded. Open its meeting from history."
+                        message =
+                            if (
+                                importDirectory?.let {
+                                    store.manifest(it).optBoolean("uploaded")
+                                } == true
+                            )
+                                "Uploaded. Open the meeting from Local history."
+                            else "Import saved on this phone."
                     }
                 }
                 .onFailure { error ->

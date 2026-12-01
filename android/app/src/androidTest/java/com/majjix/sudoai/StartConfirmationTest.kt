@@ -31,7 +31,7 @@ class StartConfirmationTest {
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
             )
         try {
-            compose.onNodeWithText("Start session").performScrollTo().performClick()
+            compose.onNodeWithText("Start recording").performClick()
             compose.onNodeWithText("Start recording?").assertIsDisplayed()
             assertFalse(CaptureService.active)
             assertTrue(store.sessions().none { store.manifest(it).optString("owner") == owner })

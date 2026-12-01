@@ -10,10 +10,17 @@ import XCTest
 final class MockHTTP: URLProtocol {
   static var code = 204
   static var requests: [URLRequest] = []
+  static var onRequest: (() -> Void)?
+  static var responseError: URLError?
   override class func canInit(with request: URLRequest) -> Bool { true }
   override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
   override func startLoading() {
     Self.requests.append(request)
+    Self.onRequest?()
+    if let error = Self.responseError {
+      client?.urlProtocol(self, didFailWithError: error)
+      return
+    }
     client?.urlProtocol(
       self,
       didReceive: HTTPURLResponse(
@@ -29,6 +36,8 @@ final class NativeTests: XCTestCase {
   override func setUpWithError() throws {
     root = FileManager.default.temporaryDirectory.appendingPathComponent("SudoAI-native-\(UUID())")
     MockHTTP.requests = []
+    MockHTTP.onRequest = nil
+    MockHTTP.responseError = nil
     MockHTTP.code = 204
   }
   override func tearDownWithError() throws { try? FileManager.default.removeItem(at: root) }
@@ -36,6 +45,18 @@ final class NativeTests: XCTestCase {
     let config = URLSessionConfiguration.ephemeral
     config.protocolClasses = [MockHTTP.self]
     return Uploader(store: store, session: URLSession(configuration: config))
+  }
+  func testOptionalLiveConfigAndPreviewFailuresDoNotStarveFinalUpload() async throws {
+    let store = try CaptureStore(root: root)
+    let id = try store.begin(owner: "alice", server: "https://a.test", title: "Synthetic live", liveTranscription: true)
+    try store.append(id, track: "mic", pcm: [Int16](repeating: 1, count: 1000), rate: 1000, at: 0)
+    try store.finish(id, duration: 1000)
+    MockHTTP.onRequest = {
+      MockHTTP.code = MockHTTP.requests.last!.url!.path.contains("/live") ? 502 : 204
+    }
+    _ = await uploader(store).run(Credential(token: "fixture", owner: "alice", name: "Alice", server: "https://a.test"))
+    XCTAssertTrue(MockHTTP.requests.last!.url!.path.hasSuffix("/finalize"))
+    XCTAssertEqual(store.history().first?.pending, 0)
   }
   func testOwnerAndOriginBoundUploadAndDurableAck() async throws {
     let store = try CaptureStore(root: root)
@@ -61,6 +82,42 @@ final class NativeTests: XCTestCase {
     XCTAssertEqual(store.history().first { $0.id == other }?.pending, 2)
     XCTAssertEqual(store.history().first { $0.id == origin }?.pending, 2)
   }
+  func testLegacyAndNewHeldCapturesMakeNoRequestsUntilSelectedResume() async throws {
+    let original = try CaptureStore(root: root)
+    let legacy = try original.begin(owner: "a", server: "https://a.test", title: "Legacy")
+    try original.finish(legacy, duration: 0)
+    let index = root.appendingPathComponent("index.json")
+    var rows = try JSONSerialization.jsonObject(with: Data(contentsOf: index)) as! [[String: Any]]
+    rows[0].removeValue(forKey: "uploadHeld")
+    try JSONSerialization.data(withJSONObject: rows).write(to: index)
+    let store = try CaptureStore(root: root)
+    let held = try store.begin(owner: "a", server: "https://a.test", title: "New held", holdUploads: true)
+    try store.finish(held, duration: 0)
+    let credential = Credential(token: "fixture", owner: "a", name: "A", server: "https://a.test")
+    let client = uploader(store)
+    _ = await client.run(credential)
+    XCTAssertEqual(MockHTTP.requests.count, 0)
+    try store.setUploadHeld(held, held: false, owner: "a", server: "https://a.test")
+    _ = await client.run(credential)
+    XCTAssertEqual(MockHTTP.requests.count, 2)
+    XCTAssertTrue(MockHTTP.requests.allSatisfy { $0.url!.path.contains(held.uuidString) })
+    XCTAssertEqual(store.history().first { $0.id == legacy }?.pending, 2)
+    XCTAssertTrue(store.history().first { $0.id == legacy }!.isUploadHeld)
+  }
+  func testHoldingDuringInFlightRequestStopsRemainingItems() async throws {
+    let store = try CaptureStore(root: root)
+    let id = try store.begin(owner: "a", server: "https://a.test", title: "In flight")
+    try store.finish(id, duration: 0)
+    MockHTTP.onRequest = {
+      do { try store.setUploadHeld(id, held: true, owner: "a", server: "https://a.test") }
+      catch { XCTFail("Cannot hold fixture: \(error)") }
+    }
+    _ = await uploader(store).run(
+      Credential(token: "fixture", owner: "a", name: "A", server: "https://a.test"))
+    XCTAssertEqual(MockHTTP.requests.count, 1)
+    XCTAssertEqual(store.history()[0].pending, 1)
+    XCTAssertTrue(store.history()[0].isUploadHeld)
+  }
   func testExpiredTokenPreservesAllQueueEntriesAndBytes() async throws {
     let store = try CaptureStore(root: root)
     let id = try store.begin(owner: "a", server: "https://a.test", title: "Expired")
@@ -73,6 +130,41 @@ final class NativeTests: XCTestCase {
     XCTAssertEqual(store.history()[0].pending, 2)
     for item in store.history()[0].uploads { XCTAssertFalse(try store.body(item).isEmpty) }
   }
+  func testGoneAfterHoldKeepsSessionAndPendingBytesAfterReopen() async throws {
+    let store = try CaptureStore(root: root)
+    let id = try store.begin(owner: "a", server: "https://a.test", title: "Held on response")
+    try store.finish(id, duration: 0)
+    let original = try store.history()[0].uploads.map { try store.body($0) }
+    MockHTTP.code = 410
+    MockHTTP.onRequest = {
+      do { try store.setUploadHeld(id, held: true, owner: "a", server: "https://a.test") }
+      catch { XCTFail("Cannot hold fixture: \(error)") }
+    }
+    _ = await uploader(store).run(
+      Credential(token: "fixture", owner: "a", name: "A", server: "https://a.test"))
+    let reopened = try CaptureStore(root: root)
+    let held = try XCTUnwrap(reopened.history().first)
+    XCTAssertEqual(MockHTTP.requests.count, 1)
+    XCTAssertTrue(held.isUploadHeld)
+    XCTAssertNotEqual(held.retired, true)
+    XCTAssertEqual(held.pending, 2)
+    XCTAssertEqual(try held.uploads.map { try reopened.body($0) }, original)
+  }
+  func testFailedHoldWriteBlocksUploadForCurrentProcess() async throws {
+    let store = try CaptureStore(root: root)
+    let id = try store.begin(owner: "a", server: "https://a.test", title: "Hold write failure")
+    try store.finish(id, duration: 0)
+    let index = root.appendingPathComponent("index.json")
+    try FileManager.default.removeItem(at: index)
+    try FileManager.default.createDirectory(at: index, withIntermediateDirectories: false)
+    XCTAssertThrowsError(
+      try store.setUploadHeld(id, held: true, owner: "a", server: "https://a.test"))
+    _ = await uploader(store).run(
+      Credential(token: "fixture", owner: "a", name: "A", server: "https://a.test"))
+    XCTAssertTrue(store.history()[0].isUploadHeld)
+    XCTAssertEqual(store.history()[0].pending, 2)
+    XCTAssertTrue(MockHTTP.requests.isEmpty)
+  }
   func testConflictStopsBeforeFinalizeAndPreservesQueue() async throws {
     let store = try CaptureStore(root: root)
     let id = try store.begin(owner: "a", server: "https://a.test", title: "Conflict")
@@ -83,6 +175,95 @@ final class NativeTests: XCTestCase {
     XCTAssertTrue(result.contains("409"))
     XCTAssertEqual(MockHTTP.requests.count, 1)
     XCTAssertEqual(store.history()[0].pending, 2)
+  }
+  func testOlderConflictDoesNotStarveHealthySessionAcrossPasses() async throws {
+    let store = try CaptureStore(root: root)
+    let old = try store.begin(owner: "a", server: "https://a.test", title: "Conflict")
+    try store.finish(old, duration: 0)
+    let healthy = try store.begin(owner: "a", server: "https://a.test", title: "Healthy")
+    try store.finish(healthy, duration: 0)
+    let credential = Credential(token: "fixture", owner: "a", name: "A", server: "https://a.test")
+    let client = uploader(store)
+    MockHTTP.onRequest = {
+      MockHTTP.code = MockHTTP.requests.last!.url!.path.contains(old.uuidString) ? 409 : 204
+    }
+    for pass in 0..<2 {
+      let result = await client.run(credential)
+      XCTAssertTrue(result.contains("409"))
+      XCTAssertTrue(result.contains("1 meeting(s) pending retry"))
+      XCTAssertEqual(store.history().first { $0.id == old }?.pending, 2)
+      XCTAssertEqual(store.history().first { $0.id == healthy }?.pending, 0)
+      XCTAssertEqual(MockHTTP.requests.count, pass == 0 ? 3 : 4)
+    }
+    let recovered = try CaptureStore(root: root)
+    XCTAssertEqual(recovered.history().first { $0.id == healthy }?.pending, 0)
+    for item in recovered.history().first(where: { $0.id == old })!.uploads {
+      XCTAssertFalse(try recovered.body(item).isEmpty)
+    }
+  }
+  func testConflictThenExpiredTokenStopsBeforeThirdSession() async throws {
+    let store = try CaptureStore(root: root)
+    var ids: [UUID] = []
+    for title in ["Conflict", "Expired", "Untouched"] {
+      let id = try store.begin(owner: "a", server: "https://a.test", title: title)
+      try store.finish(id, duration: 0)
+      ids.append(id)
+    }
+    MockHTTP.onRequest = {
+      MockHTTP.code = MockHTTP.requests.last!.url!.path.contains(ids[0].uuidString) ? 409 : 401
+    }
+    let result = await uploader(store).run(
+      Credential(token: "fixture", owner: "a", name: "A", server: "https://a.test"))
+    XCTAssertTrue(result.contains("Sign-in expired"))
+    XCTAssertEqual(MockHTTP.requests.count, 2)
+    XCTAssertFalse(MockHTTP.requests.contains { $0.url!.path.contains(ids[2].uuidString) })
+    XCTAssertTrue(store.history().allSatisfy { $0.pending == 2 })
+  }
+  func testCancelledTransportStopsAccountPass() async throws {
+    let store = try CaptureStore(root: root)
+    for title in ["Cancelled", "Untouched"] {
+      let id = try store.begin(owner: "a", server: "https://a.test", title: title)
+      try store.finish(id, duration: 0)
+    }
+    MockHTTP.responseError = URLError(.cancelled)
+    let result = await uploader(store).run(
+      Credential(token: "fixture", owner: "a", name: "A", server: "https://a.test"))
+    XCTAssertTrue(result.contains("cancelled"))
+    XCTAssertEqual(MockHTTP.requests.count, 1)
+    XCTAssertTrue(store.history().allSatisfy { $0.pending == 2 })
+  }
+  func testTimeoutAdvancesToHealthySession() async throws {
+    let store = try CaptureStore(root: root)
+    let old = try store.begin(owner: "a", server: "https://a.test", title: "Timeout")
+    try store.finish(old, duration: 0)
+    let healthy = try store.begin(owner: "a", server: "https://a.test", title: "Healthy")
+    try store.finish(healthy, duration: 0)
+    MockHTTP.onRequest = {
+      MockHTTP.responseError =
+        MockHTTP.requests.last!.url!.path.contains(old.uuidString)
+        ? URLError(.timedOut) : nil
+    }
+    let result = await uploader(store).run(
+      Credential(token: "fixture", owner: "a", name: "A", server: "https://a.test"))
+    XCTAssertTrue(result.contains("pending retry"))
+    XCTAssertEqual(MockHTTP.requests.count, 3)
+    XCTAssertEqual(store.history().first { $0.id == healthy }?.pending, 0)
+  }
+  func testMissingOldBodyDoesNotStarveHealthySession() async throws {
+    let store = try CaptureStore(root: root)
+    let old = try store.begin(owner: "a", server: "https://a.test", title: "Missing body")
+    try store.finish(old, duration: 0)
+    let healthy = try store.begin(owner: "a", server: "https://a.test", title: "Healthy")
+    try store.finish(healthy, duration: 0)
+    let item = try XCTUnwrap(store.history().first { $0.id == old }?.uploads.first)
+    try FileManager.default.removeItem(at: root.appendingPathComponent(item.file))
+    let result = await uploader(store).run(
+      Credential(token: "fixture", owner: "a", name: "A", server: "https://a.test"))
+    XCTAssertTrue(result.contains("pending retry"))
+    XCTAssertEqual(MockHTTP.requests.count, 2)
+    XCTAssertTrue(MockHTTP.requests.allSatisfy { $0.url!.path.contains(healthy.uuidString) })
+    XCTAssertEqual(store.history().first { $0.id == old }?.pending, 2)
+    XCTAssertEqual(store.history().first { $0.id == healthy }?.pending, 0)
   }
   func testVisionRecognizesSyntheticMeetingFixture() throws {
     let context = try XCTUnwrap(

@@ -11,6 +11,22 @@ final class CaptureTests: XCTestCase {
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
   }
   override func tearDownWithError() throws { try FileManager.default.removeItem(at: root) }
+  func testLiveConsentCannotBypassHoldAndPreviewFollowsEachChunk() throws {
+    let store = try CaptureStore(root: root)
+    XCTAssertThrowsError(try store.begin(owner: "alice", server: "https://a.test", title: "Held", holdUploads: true, liveTranscription: true))
+    let id = try store.begin(owner: "alice", server: "https://a.test", title: "Synthetic", liveTranscription: true)
+    try store.append(id, track: "mic", pcm: [Int16](repeating: 1, count: 21000), rate: 1000, at: 0)
+    try store.finish(id, duration: 21000)
+    let uploads = store.history().first!.uploads
+    XCTAssertTrue(uploads[1].path.hasSuffix("/live"))
+    XCTAssertEqual(uploads.filter { $0.path.contains("/live/mic/") }.count, 2)
+    XCTAssertTrue(uploads.last!.path.hasSuffix("/finalize"))
+    for i in uploads.indices where uploads[i].mime == "audio/wav" {
+      XCTAssertTrue(uploads[i+1].path.contains("/live/mic/"))
+    }
+    let recovered = try CaptureStore(root: root)
+    XCTAssertEqual(recovered.history().first!.uploads.count, uploads.count)
+  }
   func testPlayableBoundedChunksAndFinalizeOrdering() throws {
     let store = try CaptureStore(root: root)
     let id = try store.begin(
@@ -126,6 +142,29 @@ final class CaptureTests: XCTestCase {
     _ = try store.begin(owner: "bob", server: "https://a.test", title: "Other account")
     _ = try store.begin(owner: "alice", server: "https://b.test", title: "Other service")
     XCTAssertEqual(store.history(owner: "alice", server: "https://a.test").map(\.id), [own])
+  }
+  func testLegacySessionFailsClosedAndHoldChangesAreBoundAndDurable() throws {
+    let store = try CaptureStore(root: root)
+    let first = try store.begin(owner: "a", server: "https://a.test", title: "Legacy")
+    try store.finish(first, duration: 0)
+    let index = root.appendingPathComponent("index.json")
+    var rows = try JSONSerialization.jsonObject(with: Data(contentsOf: index)) as! [[String: Any]]
+    rows[0].removeValue(forKey: "uploadHeld")
+    try JSONSerialization.data(withJSONObject: rows).write(to: index)
+    let recovered = try CaptureStore(root: root)
+    XCTAssertTrue(recovered.history()[0].isUploadHeld)
+    XCTAssertFalse(recovered.uploadAllowed(first, owner: "a", server: "https://a.test"))
+    let second = try recovered.begin(owner: "a", server: "https://a.test", title: "Held", holdUploads: true)
+    XCTAssertThrowsError(try recovered.setUploadHeld(second, held: false, owner: "a", server: "https://a.test"))
+    try recovered.finish(second, duration: 0)
+    XCTAssertThrowsError(try recovered.setUploadHeld(first, held: false, owner: "b", server: "https://a.test"))
+    XCTAssertThrowsError(try recovered.setUploadHeld(first, held: false, owner: "a", server: "https://b.test"))
+    try recovered.setUploadHeld(first, held: false, owner: "a", server: "https://a.test")
+    let final = try CaptureStore(root: root)
+    XCTAssertTrue(final.uploadAllowed(first, owner: "a", server: "https://a.test"))
+    XCTAssertFalse(final.uploadAllowed(second, owner: "a", server: "https://a.test"))
+    try final.setUploadHeld(first, held: true, owner: "a", server: "https://a.test")
+    XCTAssertTrue(try CaptureStore(root: root).history().allSatisfy { $0.isUploadHeld })
   }
   func testDigestAndPKCEEncoding() {
     XCTAssertEqual(

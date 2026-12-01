@@ -83,16 +83,21 @@ final class TeamsAudioTests: XCTestCase {
     defer { try? FileManager.default.removeItem(at: root) }
     let store = try CaptureStore(root: root)
     let id = try store.begin(owner: "fixture", server: "https://fixture.test", title: "Pause")
-    let sink = CaptureSink(store: store)
-    let origin = ProcessInfo.processInfo.systemUptime
+    var instant = 100.0
+    let sink = CaptureSink(store: store, clock: { instant })
+    let origin = instant
     sink.configure(id: id, origin: origin, paused: false)
+    instant = 100.01
     sink.receive([101, 102], rate: 16000, track: "mic")
     sink.receive([201, 202], rate: 48000, track: "system")
+    instant = 100.02
     sink.configure(id: id, origin: origin, paused: true)
     sink.receive([30001], rate: 16000, track: "mic")
     sink.receive([30002], rate: 48000, track: "system")
     sink.drain()
+    instant = 100.03
     sink.configure(id: id, origin: origin, paused: false)
+    instant = 100.04
     sink.receive([103, 104], rate: 16000, track: "mic")
     sink.receive([203, 204], rate: 48000, track: "system")
     sink.drain()
@@ -106,6 +111,46 @@ final class TeamsAudioTests: XCTestCase {
         Array(bytes.bindMemory(to: Int16.self)).map { Int(Int16(littleEndian: $0)) }
       }
       XCTAssertEqual(samples, expected)
+    }
+  }
+
+  func testResumeTrimsPausedPrefixAtBothAudioRates() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = try CaptureStore(root: root)
+    let id = try store.begin(owner: "fixture", server: "https://fixture.test", title: "Boundary", holdUploads: true)
+    var instant = 100.0
+    let sink = CaptureSink(store: store, clock: { instant })
+    sink.configure(id: id, origin: 100, paused: false)
+    instant = 100.5
+    XCTAssertEqual(sink.configure(id: id, origin: 100, paused: true), 100.5)
+    instant = 101
+    XCTAssertEqual(sink.configure(id: id, origin: 100, paused: false), 101)
+    // A buffer ending exactly at Resume is entirely paused and must be dropped.
+    sink.receive([Int16](repeating: 30000, count: 2000), rate: 16000, track: "mic")
+    sink.drain()
+    XCTAssertTrue(store.history()[0].uploads.allSatisfy { $0.mime != "audio/wav" })
+    instant = 101.0625
+    // Delivery after Resume must not retimestamp a fully paused microphone buffer.
+    sink.receive([Int16](repeating: 30000, count: 2000), rate: 16000, track: "mic", endedAt: 100.9)
+    for (track, rate, sample) in [("mic", 16000, Int16(101)), ("system", 48000, Int16(202))] {
+      let paused = [Int16](repeating: 30000, count: rate / 16)
+      let resumed = [Int16](repeating: sample, count: rate / 16)
+      sink.receive(paused + resumed, rate: rate, track: track)
+    }
+    sink.drain()
+    try store.finish(id, duration: 1100)
+    let chunks = store.history()[0].uploads.filter { $0.mime == "audio/wav" }
+    XCTAssertEqual(chunks.count, 2)
+    for (track, rate, sample) in [("mic", 16000, Int16(101)), ("system", 48000, Int16(202))] {
+      let chunk = try XCTUnwrap(chunks.first { $0.path.contains("/tracks/\(track)/") })
+      let url = try XCTUnwrap(URLComponents(string: "https://fixture.test" + chunk.path))
+      XCTAssertEqual(url.queryItems?.first { $0.name == "start_ms" }?.value, "1000")
+      let samples = try store.body(chunk).dropFirst(44).withUnsafeBytes {
+        Array($0.bindMemory(to: Int16.self)).map { Int16(littleEndian: $0) }
+      }
+      XCTAssertEqual(samples, [Int16](repeating: sample, count: rate / 16))
+      XCTAssertFalse(samples.contains(30000))
     }
   }
 }

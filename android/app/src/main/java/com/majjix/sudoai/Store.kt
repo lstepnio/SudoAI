@@ -58,7 +58,7 @@ class ServerResponseException(val code: Int) :
 
 typealias UploadRequest = (String, String, ByteArray?, String, String?) -> String
 
-class Vault(context: Context) {
+class Vault(context: Context, private val authority: Any = Any()) {
     private val prefs = context.getSharedPreferences("credentials", Context.MODE_PRIVATE)
     private val key: SecretKey
         get() {
@@ -78,58 +78,64 @@ class Vault(context: Context) {
                 }
         }
 
-    fun put(name: String, value: String) {
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, key)
-        prefs
-            .edit()
-            .putString(
-                name,
-                Base64.encodeToString(
-                    cipher.iv + cipher.doFinal(value.toByteArray()),
-                    Base64.NO_WRAP,
-                ),
-            )
-            .commit()
-    }
-
-    fun get(name: String): String? =
-        try {
-            prefs.getString(name, null)?.let {
-                val bytes = Base64.decode(it, Base64.NO_WRAP)
-                Cipher.getInstance("AES/GCM/NoPadding").run {
-                    init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, bytes.copyOfRange(0, 12)))
-                    String(doFinal(bytes.copyOfRange(12, bytes.size)))
-                }
-            }
-        } catch (_: Exception) {
-            null
+    fun put(name: String, value: String) =
+        synchronized(authority) {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, key)
+            prefs
+                .edit()
+                .putString(
+                    name,
+                    Base64.encodeToString(
+                        cipher.iv + cipher.doFinal(value.toByteArray()),
+                        Base64.NO_WRAP,
+                    ),
+                )
+                .commit()
         }
 
-    fun clear() {
-        prefs.edit().clear().commit()
-    }
+    fun get(name: String): String? =
+        synchronized(authority) {
+            try {
+                prefs.getString(name, null)?.let {
+                    val bytes = Base64.decode(it, Base64.NO_WRAP)
+                    Cipher.getInstance("AES/GCM/NoPadding").run {
+                        init(
+                            Cipher.DECRYPT_MODE,
+                            key,
+                            GCMParameterSpec(128, bytes.copyOfRange(0, 12)),
+                        )
+                        String(doFinal(bytes.copyOfRange(12, bytes.size)))
+                    }
+                }
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+    fun clear() = synchronized(authority) { prefs.edit().clear().commit() }
 }
 
 class Store private constructor(val context: Context) {
-    val vault = Vault(context)
+    val vault = Vault(context, this)
     private val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
     var base: String
         get() = prefs.getString("base", "https://sudoai.example.com")!!
-        set(value) {
-            val url = URI(value.trim().trimEnd('/'))
-            require(
-                url.scheme == "https" &&
-                    url.host != null &&
-                    url.userInfo == null &&
-                    url.query == null &&
-                    url.fragment == null
-            ) {
-                "Use an HTTPS server URL"
+        set(value) =
+            synchronized(this) {
+                val url = URI(value.trim().trimEnd('/'))
+                require(
+                    url.scheme == "https" &&
+                        url.host != null &&
+                        url.userInfo == null &&
+                        url.query == null &&
+                        url.fragment == null
+                ) {
+                    "Use an HTTPS server URL"
+                }
+                require(owner == null) { "Sign out before changing server" }
+                prefs.edit().putString("base", url.toString().trimEnd('/')).commit()
             }
-            require(owner == null) { "Sign out before changing server" }
-            prefs.edit().putString("base", url.toString().trimEnd('/')).commit()
-        }
 
     val owner
         get() = vault.get("owner")
@@ -137,6 +143,15 @@ class Store private constructor(val context: Context) {
     val root = File(context.filesDir, "captures").apply { mkdirs() }
     private val uploadPrivacy = UploadPrivacy(root)
     val executor = Executors.newSingleThreadScheduledExecutor()
+    // Privacy controls must never queue behind a blocking upload response.
+    val controlExecutor = Executors.newSingleThreadExecutor()
+    private val syncLock = Any()
+    private val failedHolds = mutableSetOf<String>()
+    @Volatile
+    var uploadingId: String? = null
+        private set
+
+    val uploadIssues = java.util.concurrent.ConcurrentHashMap<String, String>()
     @Volatile var status = "Offline queue ready"
     private var failures = 0
     private var retryAt = 0L
@@ -429,28 +444,64 @@ class Store private constructor(val context: Context) {
         )
     }
 
-    fun moment(dir: File, at: Long, text: String, bookmark: Boolean, jpeg: ByteArray? = null) {
+    fun moment(
+        dir: File,
+        at: Long,
+        text: String,
+        bookmark: Boolean,
+        jpeg: ByteArray? = null,
+        bookmarkId: String? = null,
+    ): String {
+        val id = uuid()
         val j = JSONObject().put("at_ms", at).put("text", text).put("bookmarked", bookmark)
-        if (jpeg != null && jpeg.size <= 2 * 1024 * 1024)
+        if (jpeg != null && jpeg.size <= 2 * 1024 * 1024) {
             j.put("image_base64", Base64.encodeToString(jpeg, Base64.NO_WRAP))
-        enqueue(
-            dir,
-            "PUT",
-            "/api/v1/sessions/${dir.name}/moments/${uuid()}",
-            j.toString().toByteArray(),
-        )
+            if (bookmarkId != null) j.put("bookmark_id", bookmarkId)
+        }
+        enqueue(dir, "PUT", "/api/v1/sessions/${dir.name}/moments/$id", j.toString().toByteArray())
+        return id
     }
 
     @Synchronized
-    fun close(dir: File, duration: Long) {
+    fun close(dir: File, duration: Long, recovered: Boolean = false) {
         val m = manifest(dir)
         if (m.optBoolean("closed") || m.optBoolean("deleted")) return
         for (track in listOf("mic", "omi", "playback", "import")) m.put(
             "count_$track",
             nextSequence(dir, track),
         )
+        if (recovered) m.put("recovered", true)
         m.put("closed", true).put("duration_ms", maxOf(duration, latestEventEnd(dir)))
         atomic(File(dir, "session.json"), m.toString())
+    }
+
+    fun meetingStates(
+        currentOwner: String,
+        server: String,
+        ids: List<String>,
+    ): Map<String, String> {
+        val token =
+            synchronized(this) {
+                if (owner != currentOwner || base != server) return emptyMap()
+                vault.get("token") ?: return emptyMap()
+            }
+        val states = mutableMapOf<String, String>()
+        for (page in ids.chunked(100)) {
+            val payload = JSONObject().put("ids", org.json.JSONArray(page)).toString().toByteArray()
+            val response =
+                requestAt(
+                    server,
+                    token,
+                    "POST",
+                    "/api/v1/meeting-states",
+                    payload,
+                    "application/json",
+                    null,
+                )
+            val values = JSONObject(response).getJSONObject("states")
+            for (id in page) if (values.has(id)) states[id] = values.getString(id)
+        }
+        return states
     }
 
     fun request(
@@ -461,12 +512,32 @@ class Store private constructor(val context: Context) {
         auth: Boolean = true,
         digest: String? = null,
     ): String {
-        val conn = URI(base + path).toURL().openConnection() as HttpURLConnection
+        return requestAt(
+            base,
+            if (auth) vault.get("token") else null,
+            method,
+            path,
+            bytes,
+            mime,
+            digest,
+        )
+    }
+
+    private fun requestAt(
+        server: String,
+        token: String?,
+        method: String,
+        path: String,
+        bytes: ByteArray?,
+        mime: String,
+        digest: String?,
+    ): String {
+        val conn = URI(server + path).toURL().openConnection() as HttpURLConnection
         conn.instanceFollowRedirects = false
         conn.requestMethod = method
         conn.connectTimeout = 15000
         conn.readTimeout = 30000
-        if (auth) conn.setRequestProperty("Authorization", "Bearer ${vault.get("token") ?: ""}")
+        if (token != null) conn.setRequestProperty("Authorization", "Bearer $token")
         conn.setRequestProperty("Content-Type", mime)
         if (digest != null) conn.setRequestProperty("X-Content-SHA256", digest)
         try {
@@ -579,113 +650,193 @@ class Store private constructor(val context: Context) {
             end,
             "App process interrupted; capture did not restart automatically",
         )
-        close(dir, end)
+        close(dir, end, recovered = true)
     }
 
     @Synchronized
     private fun deletedAtServer(dir: File) {
-        val m =
-            manifest(dir).put("deleted", true).put("closed", true).put("title", "Deleted meeting")
+        val m = manifest(dir)
+        // A response admitted before Hold must not destroy held, unacknowledged payloads.
+        // Explicit resume can reconcile the remote deletion on the next request.
+        if (m.optBoolean("upload_held") || dir.name in failedHolds) return
+        m.put("deleted", true).put("closed", true).put("title", "Deleted meeting")
         atomic(File(dir, "session.json"), m.toString())
         dir.listFiles()?.filter { it.name != "session.json" }?.forEach { it.deleteRecursively() }
         syncDirectory(dir)
     }
 
-    fun sync(
-        send: UploadRequest = { method, path, bytes, mime, digest ->
-            request(method, path, bytes, mime, digest = digest)
-        }
-    ) {
-        sweepAcknowledged()
-        if (owner == null || vault.get("token").isNullOrEmpty()) {
-            status = "Sign in to sync"
-            return
-        }
-        val errors = mutableListOf<String>()
-        for (dir in uploadPrivacy.uploadableSessions(owner!!, base)) {
+    private class UploadStopped : RuntimeException()
+
+    // Admission is the request-start linearization point. A permit is single use and binds
+    // the origin and credential before releasing the metadata monitor. Hold commits under
+    // that same monitor; admitted requests may finish, but no later request is admitted.
+    // No network connection, body write or response wait holds the metadata monitor.
+    private fun admitUpload(
+        dir: File,
+        expectedOwner: String,
+        expectedServer: String,
+        expectedToken: String,
+        canContinue: () -> Boolean,
+    ): JSONObject =
+        synchronized(this) {
             val m = manifest(dir)
             if (
-                m.getString("owner") != owner ||
-                    m.getString("server") != base ||
+                !canContinue() ||
+                    owner != expectedOwner ||
+                    base != expectedServer ||
+                    vault.get("token") != expectedToken ||
+                    m.optString("owner") != expectedOwner ||
+                    m.optString("server") != expectedServer ||
+                    m.optBoolean("upload_held") ||
                     m.optBoolean("uploaded") ||
                     m.optBoolean("deleted") ||
-                    m.optBoolean("upload_held")
+                    dir.name in failedHolds
             )
-                continue
-            try {
-                if (m.optBoolean("is_import")) ensureImportQueued(dir)
-                for (job in
-                    dir.listFiles()!!.filter { it.extension == "job" }.sortedBy { it.name }) {
-                    val j = JSONObject(job.readText())
-                    val body = File(dir, j.getString("body"))
-                    val bytes = body.readBytes()
-                    require(sha(bytes) == j.getString("digest")) { "Local integrity check failed" }
-                    val response =
-                        send(
-                            j.getString("method"),
-                            j.getString("path"),
-                            bytes,
-                            j.getString("mime"),
-                            j.getString("digest"),
-                        )
-                    if (j.getString("path") == "/api/v1/import") {
-                        val canonical = JSONObject(response).getString("id")
-                        UUID.fromString(canonical)
-                        m.put("canonical_id", canonical)
-                        atomic(File(dir, "session.json"), m.toString())
-                    }
-                    acknowledge(dir, job)
-                }
-                if (m.optBoolean("is_import")) {
-                    require(m.optString("canonical_id").isNotBlank()) {
-                        "Import needs its canonical meeting response; open the server library or reimport the source"
-                    }
-                    m.put("uploaded", true)
-                    atomic(File(dir, "session.json"), m.toString())
-                }
-                if (m.optBoolean("closed") && !m.optBoolean("is_import")) {
-                    m.put("duration_ms", maxOf(m.optLong("duration_ms"), latestEventEnd(dir)))
-                    atomic(File(dir, "session.json"), m.toString())
-                    val tracks = JSONObject()
-                    for (track in listOf("mic", "omi", "playback", "import")) if (
-                        m.optInt("count_$track") > 0
-                    )
-                        tracks.put(track, m.optInt("count_$track"))
-                    send(
-                        "POST",
-                        "/api/v1/sessions/${dir.name}/finalize",
-                        JSONObject()
-                            .put("duration_ms", m.getLong("duration_ms"))
-                            .put("tracks", tracks)
-                            .toString()
-                            .toByteArray(),
-                        "application/json",
-                        null,
-                    )
-                    m.put("uploaded", true)
-                    atomic(File(dir, "session.json"), m.toString())
-                }
-            } catch (e: ServerResponseException) {
-                if (e.code == 410) {
-                    deletedAtServer(dir)
-                    continue
-                }
-                if (e.code == 401) throw e
-                errors += e.message.orEmpty()
-            } catch (e: Exception) {
-                errors += e.message ?: "Upload interrupted"
-            }
+                throw UploadStopped()
+            m
         }
-        if (errors.isNotEmpty())
-            throw IllegalStateException("${errors.size} session(s) pending: ${errors.first()}")
-        val held = visibleSessions().count { manifest(it).optBoolean("upload_held") }
-        status =
-            if (held > 0) "Sync complete; $held session(s) held on this phone" else "Sync complete"
-    }
+
+    fun sync(canContinue: () -> Boolean = { true }, send: UploadRequest? = null) =
+        synchronized(syncLock) {
+            sweepAcknowledged()
+            val (currentOwner, server, token) =
+                synchronized(this) { Triple(owner, base, vault.get("token")) }
+            if (currentOwner == null || token.isNullOrEmpty()) {
+                status = "Sign in to sync"
+                return@synchronized
+            }
+            val transport: UploadRequest =
+                send
+                    ?: { method, path, bytes, mime, digest ->
+                        requestAt(server, token, method, path, bytes, mime, digest)
+                    }
+            val errors = mutableListOf<String>()
+            for (dir in uploadPrivacy.uploadableSessions(currentOwner, server)) {
+                try {
+                    synchronized(this) {
+                        admitUpload(dir, currentOwner, server, token, canContinue)
+                        ensureImportQueued(dir)
+                    }
+                    val jobs =
+                        synchronized(this) {
+                            dir.listFiles()!!.filter { it.extension == "job" }.sortedBy { it.name }
+                        }
+                    for (job in jobs) {
+                        val j = JSONObject(job.readText())
+                        val bytes = File(dir, j.getString("body")).readBytes()
+                        require(sha(bytes) == j.getString("digest")) {
+                            "Local integrity check failed"
+                        }
+                        admitUpload(dir, currentOwner, server, token, canContinue)
+                        uploadingId = dir.name
+                        val response =
+                            transport(
+                                j.getString("method"),
+                                j.getString("path"),
+                                bytes,
+                                j.getString("mime"),
+                                j.getString("digest"),
+                            )
+                        synchronized(this) {
+                            if (j.getString("path") == "/api/v1/import") {
+                                val canonical = JSONObject(response).getString("id")
+                                UUID.fromString(canonical)
+                                // Reread so a concurrent Hold or close cannot be overwritten.
+                                val m = manifest(dir).put("canonical_id", canonical)
+                                atomic(File(dir, "session.json"), m.toString())
+                            }
+                            acknowledge(dir, job)
+                        }
+                    }
+                    val finalBody =
+                        synchronized(this) {
+                            val m = manifest(dir)
+                            if (m.optBoolean("is_import")) {
+                                if (dir.listFiles()!!.none { it.extension == "job" }) {
+                                    require(m.optString("canonical_id").isNotBlank()) {
+                                        "Import needs its canonical meeting response; open the server library or reimport the source"
+                                    }
+                                    atomic(
+                                        File(dir, "session.json"),
+                                        m.put("uploaded", true).toString(),
+                                    )
+                                }
+                                null
+                            } else if (
+                                !m.optBoolean("closed") ||
+                                    dir.listFiles()!!.any { it.extension == "job" }
+                            )
+                                null
+                            else {
+                                admitUpload(dir, currentOwner, server, token, canContinue)
+                                m.put(
+                                    "duration_ms",
+                                    maxOf(m.optLong("duration_ms"), latestEventEnd(dir)),
+                                )
+                                atomic(File(dir, "session.json"), m.toString())
+                                val tracks = JSONObject()
+                                for (track in listOf("mic", "omi", "playback", "import")) if (
+                                    m.optInt("count_$track") > 0
+                                )
+                                    tracks.put(track, m.optInt("count_$track"))
+                                JSONObject()
+                                    .put("duration_ms", m.getLong("duration_ms"))
+                                    .put("tracks", tracks)
+                                    .toString()
+                                    .toByteArray()
+                            }
+                        }
+                    if (finalBody != null) {
+                        // Finalization has its own admission, after local body preparation.
+                        admitUpload(dir, currentOwner, server, token, canContinue)
+                        uploadingId = dir.name
+                        transport(
+                            "POST",
+                            "/api/v1/sessions/${dir.name}/finalize",
+                            finalBody,
+                            "application/json",
+                            null,
+                        )
+                        synchronized(this) {
+                            atomic(
+                                File(dir, "session.json"),
+                                manifest(dir).put("uploaded", true).toString(),
+                            )
+                        }
+                    }
+                    uploadIssues.remove(dir.name)
+                } catch (_: UploadStopped) {
+                    // Hold, account/origin change or scheduler cancellation retains queued bytes.
+                } catch (e: ServerResponseException) {
+                    if (e.code == 410) {
+                        deletedAtServer(dir)
+                        continue
+                    }
+                    uploadIssues[dir.name] =
+                        if (e.code == 401) "Sign in again to upload"
+                        else "Upload interrupted · Will retry"
+                    if (e.code == 401) throw e
+                    errors += e.message.orEmpty()
+                } catch (e: Exception) {
+                    uploadIssues[dir.name] = "Upload interrupted · Will retry"
+                    errors += e.message ?: "Upload interrupted"
+                } finally {
+                    uploadingId = null
+                }
+            }
+            if (errors.isNotEmpty())
+                throw IllegalStateException("${errors.size} session(s) pending: ${errors.first()}")
+            val held = visibleSessions().count { manifest(it).optBoolean("upload_held") }
+            status =
+                if (held > 0) "Sync complete; $held session(s) held on this phone"
+                else "Sync complete"
+        }
 
     @Synchronized
     fun holdUpload(dir: File) {
         require(CaptureService.activeId != dir.name) { "Stop this session before holding upload" }
+        // A failed disk commit also blocks admission in this process until explicit resume.
+        failedHolds.add(dir.name)
         uploadPrivacy.hold(dir, owner ?: error("Sign in to hold upload"), base)
         status = "Upload held for ${dir.name}"
     }
@@ -693,6 +844,7 @@ class Store private constructor(val context: Context) {
     @Synchronized
     fun resumeUpload(dir: File) {
         uploadPrivacy.resume(dir, owner ?: error("Sign in to resume upload"), base)
+        failedHolds.remove(dir.name)
         status = "Upload resumed for ${dir.name}"
     }
 

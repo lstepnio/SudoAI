@@ -1,6 +1,28 @@
 {% extends "base.html" %}
-{% from "forms.html" import askform,importform,refs %}
+{% from "forms.html" import askform,importform,refs,sources,state_badge %}
+{% from "tasks.html" import task_editor %}
+{% macro recent(meetings, selected=none) %}
+    <section class="panel meeting-list">
+        <div class="listhead">
+            <h2>Recent meetings</h2>
+            <span>{{ meetings|length }}</span>
+        </div>
+        {% for m in meetings %}
+            <a class="meeting-row" href="/?meeting={{ m.id }}#brief-title" {% if m.id==selected %}aria-current="true"{% endif %}>
+                <strong>{{ m.title }}</strong>
+                <small><time datetime="{{ m.started_at }}">{{ m.started_at|library_date }}</time> · {{ m.duration_ms|clock }}</small>
+                {{ state_badge(m.state) }}
+            </a>
+        {% else %}
+            <div class="empty">
+                <h3>Your first meeting</h3>
+                <p>Start a recording from the Mac menu bar or your Android phone, or import a transcript.</p>
+            </div>
+        {% endfor %}
+    </section>
+{% endmacro %}
 {% block main %}
+    <script src="/static/tasks.js" defer></script>
     {% if section=="actions" %}
         <section class="intro">
             <h1>Action items</h1>
@@ -18,33 +40,43 @@
                         <a href="/sessions/{{ task.session_id }}">{{ task.meeting }}</a>
                         {% if task.owner %}· {{ task.owner }}{% endif %}
                     {% if task.due %}· {{ task.due }}{% endif %} {{ refs(task.references) }}</p>
+                    {{ task_editor(task, task.session_id) }}
                 </article>
             {% else %}
                 <p class="empty">Action items appear here when a meeting establishes a next step.</p>
             {% endfor %}
         </section>
     {% else %}
-        <section class="intro split">
-            <div>
-                <h1>Meeting library</h1>
-            </div>
-            <button class="primary" id="open-import">+ Import meeting</button>
+        <section class="library-intro">
+            <h1>Meeting library</h1>
+            <form method="get" class="search" role="search">
+                <label class="sr" for="search">Search meeting titles, transcripts and screen text</label>
+                <input type="search"
+                       id="search"
+                       name="q"
+                       value="{{ q }}"
+                       placeholder="Search your meetings"
+                       maxlength="500">
+                <button class="primary" type="submit">Search</button>
+            </form>
+            <button class="button" id="open-import">Import meeting</button>
         </section>
-        <div class="columns">
+        <div class="{{ 'library-layout' if brief else 'columns' }}">
+            {% if brief %}
+                <nav class="meeting-rail" aria-label="Choose a meeting">{{ recent(meetings, brief.id) }}</nav>
+            {% endif %}
             <section>
-                <form method="get" class="search">
-                    <label class="sr" for="search">Search transcripts and screen text</label>
-                    <input type="search"
-                           id="search"
-                           name="q"
-                           value="{{ q }}"
-                           placeholder="Search transcripts and slides"
-                           maxlength="500">
-                    <button type="submit">Search</button>
-                </form>
                 {% if q %}
-                    <section class="panel">
-                        <h2>Search results</h2>
+                    <section class="panel meeting-list">
+                        <div class="listhead">
+                            <h2>Search results</h2>
+                            <a href="/">Clear search</a>
+                        </div>
+                        {% if title_matches %}
+                            <h3>Meeting titles</h3>
+                            {% for hit in title_matches %}<article class="entry"><a href="/sessions/{{ hit.id }}">{{ hit.title }}</a> {{ state_badge(hit.state) }}</article>{% endfor %}
+                        {% endif %}
+                        {% if results %}<h3>Matching excerpts</h3>{% endif %}
                         {% for r in results %}
                             <article class="entry">
                                 <a href="/sessions/{{ r.session_id }}#e-{{ r.id }}">{{ r.title }}</a>
@@ -52,38 +84,52 @@
                                 <p>{{ r.text|truncate(300) }}</p>
                             </article>
                         {% else %}
-                            <p class="empty">No matching transcript or slide text.</p>
+                            {% if not title_matches %}<p class="empty">No matching evidence or meeting titles. Try a different word or a shorter phrase.</p>{% endif %}
                         {% endfor %}
                     </section>
                 {% else %}
-                    <section class="panel">
-                        <div class="listhead">
-                            <h2>Meetings</h2>
-                            <span>{{ meetings|length }}</span>
-                        </div>
-                        {% for m in meetings %}
-                            <a class="meeting-row" href="/sessions/{{ m.id }}">
-                                <div>
-                                    <small>{{ m.started_at[:10] }} · {{ {'macos':'Mac','android':'Android','import':'Import'}.get(m.device,m.device) }}</small>
-                                    <strong>{{ m.title }}</strong>
-                                    <small>{{ m.duration_ms|clock }}{% if m.moments %} · {{ m.moments }} screen moments{% endif %}
-                                    </small>
+                    {% if brief %}
+                        <section class="panel brief-sheet" aria-labelledby="brief-title">
+                            <form class="meeting-picker" method="get">
+                                <label for="brief-pick">Recent meetings</label>
+                                <select id="brief-pick" name="meeting">
+                                    {% for item in meetings %}<option value="{{ item.id }}"
+                                                                      {% if item.id == brief.id %}selected{% endif %}>{{ item.title }}</option>{% endfor %}
+                                </select>
+                                <button type="submit">View</button>
+                            </form>
+                            <header class="brief-heading">
+                                <div><h2 id="brief-title" tabindex="-1"><a href="/sessions/{{ brief.id }}">{{ brief.title }}</a></h2>
+                                    <p class="meta">{{ brief.started_at|library_date }} · {{ brief.duration_ms|clock }}</p>
                                 </div>
-                                <span class="state">{{ m.state }}</span>
-                            </a>
-                        {% else %}
-                            <div class="empty">
-                                <h3>Your first meeting</h3>
-                                <p>Start a recording from the Mac menu bar or your Pixel, or import a transcript.</p>
-                            </div>
-                        {% endfor %}
-                    </section>
+                                {{ state_badge(brief.state) }}
+                            </header>
+                            {% if brief.decision %}
+                                <div class="decision">
+                                    <h3>Decision</h3>
+                                    <p>{{ brief.decision.text }}</p>
+                                    {{ sources(brief.decision.references, brief.speakers) }}
+                                </div>
+                            {% elif brief.excerpt %}
+                                <div class="excerpt">
+                                    <h3>From the recording</h3>
+                                    <blockquote>
+                                        {{ brief.excerpt.text|truncate(420) }}
+                                    </blockquote>
+                                    <a href="/sessions/{{ brief.id }}#e-{{ brief.excerpt.id }}">{{ brief.excerpt.speaker }} · {{ brief.excerpt.start_ms|clock }} ↗</a>
+                                </div>
+                            {% endif %}
+                            {% if brief.action %}<div class="next-step"><h3>Next step</h3><p>{{ brief.action.text }}</p>{% if brief.action.owner or brief.action.due %}<small>{{ [brief.action.owner,brief.action.due]|select|join(" · ") }}</small>{% endif %}</div>{% endif %}
+                            <a class="read-brief" href="/sessions/{{ brief.id }}">{{ 'View processing status' if brief.state in ('processing','failed','capturing') else 'Open full meeting' }} →</a>
+                        </section>
+                    {% endif %}
                 {% endif %}
+                {% if not q and not brief %}{{ recent(meetings) }}{% endif %}
             </section>
-            <aside>{{ askform() }}{% if android_build %}
+            <aside class="library-ask">{{ askform() }}{% if android_build %}
                 <section class="panel">
                     <h2>Android app</h2>
-                    <a class="button" href="/downloads/android">Download pilot APK</a>
+                    <a class="button" href="/downloads/android">Download Android app</a>
                 </section>
     {% endif %}
     </aside>

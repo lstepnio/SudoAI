@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+{% from "forms.html" import askform, refs %}
+{% block title %}{{ 'Daily recap' if recap else 'Memories' }}{% endblock %}
+{% block main %}
+<section class="intro">
+    <h1>{{ 'Daily recap' if recap else 'Memories' }}</h1>
+    {% if recap %}
+        <form action="/recap" method="get">
+            <label>Date <input type="date" name="day" value="{{ recap.day }}" required></label>
+            <label>Time zone <input name="zone" value="{{ recap.zone }}" aria-label="IANA time zone" required></label>
+            <button type="submit">Show recap</button>
+        </form>
+    {% else %}
+        <form action="/memories" method="get">
+            <label>Search memories <input type="search" name="q" value="{{ q }}" maxlength="500"></label>
+            <button type="submit">Search</button>
+        </form>
+    {% endif %}
+</section>
+<div class="columns">
+    <section class="panel">
+        {% if recap %}
+            <h2>Conversations</h2>
+            {% for meeting in recap.meetings %}
+                <p><a href="/sessions/{{ meeting.id }}">{{ meeting.title }}</a></p>
+            {% else %}
+                <p class="empty">No conversations for this date.</p>
+            {% endfor %}
+        {% endif %}
+        {% for item in items %}
+            <article class="entry">
+                <strong>{{ item.text }}</strong>
+                {% if item.completed %}<span> · Completed</span>{% endif %}
+                <p>{{ (item.kind or item.section)|capitalize }} ·
+                    <a href="/sessions/{{ item.session_id }}">{{ item.meeting }}</a>
+                    {{ refs(item.references) }}
+                </p>
+                {% if item.original_text and item.original_text != item.text %}
+                    <p>Original commitment: {{ item.original_text }}</p>
+                {% endif %}
+            </article>
+        {% else %}
+            <p class="empty">No cited {{ 'findings' if recap else 'memories' }} to show.</p>
+        {% endfor %}
+    </section>
+    <aside>{{ askform() }}</aside>
+</div>
+{% endblock %}

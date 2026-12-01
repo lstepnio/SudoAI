@@ -1,0 +1,29 @@
+<section class="panel" id="live-preview" data-session="{{ m.id }}" data-active="{{ m.state == 'capturing' }}">
+    <h2>Live transcript preview</h2>
+    <p>Draft text and speaker estimates may change. Final transcript citations use the timeline.</p>
+    <button type="button" id="refresh-live">Refresh preview</button>
+    <div id="live-transcript"></div>
+</section>
+<section class="panel" id="voice-profiles">
+    <h2>Voice profiles</h2>
+    <p>Choose a short recording of one consenting speaker. Selected profiles can send that audio to the speech provider during speaker separation. The profile expires with the source audio.</p>
+    {% if m.voice_samples %}
+    <form id="voice-enrollment" data-session="{{ m.id }}">
+        <label>Speaker label <input name="profile_name" maxlength="80" required></label>
+        <label>Microphone clip
+            <select name="clip" required>
+                {% for clip in m.voice_samples %}
+                    <option value="{{ clip.seq }}">Clip {{ loop.index }} · {{ clip.start_ms|clock }} to {{ clip.end_ms|clock }}</option>
+                {% endfor %}
+            </select>
+        </label>
+        <button id="preview-voice-clip" type="button">Load selected clip</button>
+        <audio id="voice-clip" controls preload="none"></audio>
+        <label>Start within clip (seconds) <input name="start" type="number" value="0" min="0" step="0.1" required></label>
+        <label>End within clip (seconds) <input name="end" type="number" value="2" min="2" step="0.1" required></label>
+        <label><input name="consent" type="checkbox" required> The speaker explicitly agreed to reuse this sample for identification.</label>
+        <button type="submit">Save voice profile</button>
+    </form>
+    {% endif %}
+    <div id="voice-profile-list"></div>
+</section>

@@ -1,0 +1,80 @@
+{% extends "base.html" %}
+{% from "forms.html" import askform, refs %}
+{% block title %}{{ project.name }}{% endblock %}
+{% block main %}
+<section class="intro split">
+    <div>
+        <a class="back" href="/projects">← Projects</a>
+        <h1>{{ project.name }}</h1>
+    </div>
+    {% if prep %}
+        <a class="button" href="/projects/{{ project.id }}">View project history</a>
+    {% else %}
+        <a class="button primary" href="/projects/{{ project.id }}?view=prep">Prepare for next meeting</a>
+    {% endif %}
+</section>
+<div class="columns">
+    <section>
+        <div class="panel">
+            <h2>{{ 'Current decisions' if prep else 'Decision history' }}</h2>
+            {% for item in project.decisions if not prep or (not item.replaced_by and not item.replacement_unavailable) %}
+                <article class="entry">
+                    <strong>{{ item.text }}</strong>
+                    <p><a href="/sessions/{{ item.session_id }}">{{ item.meeting }}</a> · {{ item.started_at[:10] }} {{ refs(item.references) }}</p>
+                    {% if item.replaced_by or item.replacement_unavailable %}
+                        {% if item.replaced_by %}
+                            <p>Replaced by {{ item.replaced_by.text }} · {{ item.replaced_by.meeting }} {{ refs(item.replaced_by.references) }}</p>
+                        {% else %}
+                            <p>A replacement was marked but its cited decision is currently unavailable.</p>
+                        {% endif %}
+                        <button type="button" class="undo-replacement" data-project="{{ project.id }}" data-earlier="{{ item.key }}">Undo replacement</button>
+                    {% elif not prep and item.meeting_time %}
+                        {% set newer = project.decisions | rejectattr('session_id', 'equalto', item.session_id) | selectattr('meeting_time') | selectattr('meeting_time', 'gt', item.meeting_time) | list %}
+                        {% if newer %}
+                            <form class="replace-decision" data-project="{{ project.id }}" data-earlier="{{ item.key }}">
+                                <label for="replacement-{{ item.key }}">Replacement decision</label>
+                                <select id="replacement-{{ item.key }}" name="later" required>
+                                    <option value="">Choose a newer decision</option>
+                                    {% for option in newer %}
+                                        <option value="{{ option.key }}">{{ option.started_at[:10] }} · {{ option.text }}</option>
+                                    {% endfor %}
+                                </select>
+                                <button type="submit">Mark as replaced</button>
+                            </form>
+                        {% endif %}
+                    {% endif %}
+                </article>
+            {% else %}
+                <p class="empty">No cited decisions yet.</p>
+            {% endfor %}
+        </div>
+        <div class="panel">
+            <h2>Open commitments</h2>
+            {% for item in project.open_actions %}
+                <article class="entry">
+                    <label><input class="check-task" type="checkbox" data-session="{{ item.session_id }}" data-task="{{ item.task_id }}" data-refresh="true">{{ item.text }}</label>
+                    {% if item.user_edited %}<p>Edited task · Original commitment: {{ item.original_text }}</p>{% endif %}
+                    <p><a href="/sessions/{{ item.session_id }}">{{ item.meeting }}</a>{% if item.owner %} · {{ item.owner }}{% endif %}{% if item.due %} · {{ item.due }}{% endif %} {{ refs(item.references) }}</p>
+                </article>
+            {% else %}
+                <p class="empty">No open cited commitments.</p>
+            {% endfor %}
+        </div>
+    </section>
+    <aside>
+        {{ askform(project_id=project.id) }}
+        <section class="panel">
+            <h2>Project meetings</h2>
+            {% for meeting in project.meetings %}
+                <a class="meeting-row" href="/sessions/{{ meeting.id }}">{{ meeting.title }} <small>{{ meeting.started_at[:10] }}</small></a>
+            {% else %}
+                <p class="empty">Assign a meeting to this project from its meeting page.</p>
+            {% endfor %}
+            <a href="/">Open meeting library</a>
+        </section>
+        {% if not prep %}
+            <button class="delete-project" type="button" data-project="{{ project.id }}">Delete project</button>
+        {% endif %}
+    </aside>
+</div>
+{% endblock %}

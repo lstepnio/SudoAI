@@ -1,9 +1,5 @@
 # SudoAI
 
-Experimental audio-first meeting capture for macOS and Android, with a self-hosted private library.
-
-**Pilot status:** Android microphone Stop/restart behavior and interrupted/offline audio recovery still require validation. An unexpected capture was observed during testing. Use controlled, consented tests; this is not qualified for unattended recording. Screen capture is optional and secondary.
-
 SudoAI records user-started meetings and Omi voice notes on macOS and Android. Native clients queue captures offline and upload them to a private, per-user library on a self-hosted server. OpenAI transcribes the audio and prepares cited summaries and answers. Transcripts and local OCR are searchable even when an original recording has expired.
 
 ## Use the apps
@@ -12,6 +8,10 @@ SudoAI records user-started meetings and Omi voice notes on macOS and Android. N
 - On Android, sign in once, choose a phone or Omi source, and start from the visible app. When notifications are allowed, the ongoing notification provides recording controls. If notifications are denied, stop capture from the app. Screen sharing uses Android's per-session picker. Playback capture is limited to sources Android allows.
 - For a mobile call, import an available Teams VTT transcript or an exported audio file. A pendant recording made on speakerphone captures acoustic room sound. A headset keeps the remote participant out of that room recording.
 - Use the web library for decisions, action items, timestamps, screen moments, questions, Markdown exports, and deletion. Capture workplace material only when the participants and the applicable workplace policy permit recording and processing on this service. Local recording controls are visible on the recording device.
+- Opt into Mac live transcription for an individual recording when upload Hold is off and participants have agreed to processing. The draft updates after sealed audio chunks are uploaded and processed. Final recognition and citations use the original recording path. Optional speaker separation identifies turns within a chunk. An enrolled voice can add an estimated label.
+- Enroll a voice profile from a retained microphone clip on a meeting page, using a 2 to 10 second segment and explicit speaker consent. Profiles reference the original audio, expire with it, and can be removed. Selected references are sent to the transcription provider for matching.
+- The optional speaker preview uses an OpenAI diarization adapter with a February 26, 2027 retirement date. Qualify a replacement for continuing speaker separation and voice matching. [OpenAI speech-to-text guide](https://developers.openai.com/api/docs/guides/speech-to-text)
+- Open **Memories** to search reusable cited people, places, preferences, and commitments extracted during processing. **Daily recap** groups cited findings by a date and time zone. Edit or complete an action item in the library, or send a draft to Todoist for review. Existing meetings gain extracted memories when summarized again through an authorized processing flow.
 
 ## Build and test
 
@@ -36,7 +36,7 @@ python3.13 -m venv .venv
 
 The health endpoint is /healthz. The anonymous home page is public. Library data requires authentication even on LAN. A complete development login needs an HTTPS public URL and an OIDC client. The test suite uses synthetic identities and a temporary database.
 
-See [self-hosting](docs/self-hosting.md) for a single-container deployment example. Replace the example service origins before signing in. No recordings, signing keys or deployment credentials are included.
+See [self-hosting](docs/self-hosting.md) for deployment and example service origins.
 
 ## Service configuration
 
@@ -45,7 +45,7 @@ See [self-hosting](docs/self-hosting.md) for a single-container deployment examp
 | SUDOAI_URL | HTTPS library origin, default https://sudoai.example.com. Register the exact /auth/callback path on this origin. |
 | SUDOAI_ISSUER, SUDOAI_CLIENT_ID, SUDOAI_CLIENT_SECRET | Authentik confidential authorization-code client. Use the signed ID token, an exact issuer, and the default profile mapping with a groups claim. |
 | SUDOAI_GROUP | Required pilot group, default SudoAI Users. Native clients use system-browser PKCE and store the resulting device credential in the operating system's credential store. |
-| SUDOAI_OPENAI_KEY_FILE | Protected project key, default /run/secrets/sudoai-openai. Audio and selected text go to OpenAI. Screen images stay on the clients and your server. Responses requests use store=false. |
+| SUDOAI_OPENAI_KEY_FILE | Protected project key, default /run/secrets/sudoai-openai. Audio and selected text go to OpenAI. Screen images stay on the clients and one. Responses requests use store=false. |
 | SUDOAI_SPEECH_MODEL, SUDOAI_TEXT_MODEL | Defaults are gpt-transcribe and gpt-5-mini. The library records submitted audio duration, model IDs, and text token counts. |
 | SUDOAI_DATA, SUDOAI_MEDIA | Separate private directories for the durable library and expiring raw media. Use persistent local filesystems. |
 

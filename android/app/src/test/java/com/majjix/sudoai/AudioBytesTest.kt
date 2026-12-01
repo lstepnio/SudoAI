@@ -7,6 +7,15 @@ import org.junit.Test
 
 class AudioBytesTest {
     @Test
+    fun signalMeterReflectsPcmAmplitudeAndHandlesPartialFrames() {
+        assertEquals(0, signalBars(byteArrayOf(1)))
+        assertEquals(0, signalBars(ByteArray(32)))
+        val quiet = signalBars(byteArrayOf(0, 2, 0, -2))
+        assertTrue(quiet in 1..11)
+        assertEquals(12, signalBars(byteArrayOf(0, -128, -1, 127)))
+    }
+
+    @Test
     fun wavHeaderMatchesSamples() {
         val pcm = ByteArray(640) { it.toByte() }
         val wav = AudioBytes.wav(pcm)

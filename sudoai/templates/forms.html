@@ -1,7 +1,9 @@
-{% macro askform(sid='') %}
+{% macro askform(sid='', project_id='') %}
     <section class="askbox">
-        <h2>Ask {{ 'this meeting' if sid else 'your library' }}</h2>
-        <form class="ask-form" data-session="{{ sid }}">
+        <h2>Ask {{ 'this meeting' if sid else 'this project' if project_id else 'your library' }}</h2>
+        <form class="ask-form"
+              data-session="{{ sid }}"
+              data-project="{{ project_id }}">
             <label class="sr" for="question">Your question</label>
             <input id="question"
                    name="question"
@@ -15,9 +17,9 @@
     </section>
 {% endmacro %}
 {% macro importform(sid='') %}
-    <dialog id="import-dialog">
+    <dialog id="import-dialog" aria-labelledby="import-title">
         <form class="import-form" data-session="{{ sid }}">
-            <h2>{{ 'Attach to this meeting' if sid else 'Import a meeting' }}</h2>
+            <h2 id="import-title">{{ 'Attach to this meeting' if sid else 'Import a meeting' }}</h2>
             <p>Choose a Teams VTT transcript or an exported audio recording.</p>
             {% if not sid %}
                 <label>
@@ -43,6 +45,21 @@
     {% for ref in items %}
         <a class="cite"
            href="/sessions/{{ ref.session_id }}#e-{{ ref.id }}"
+           aria-label="Read supporting excerpt at {{ ref.at_ms|clock }}: {{ ref.quote }}"
            title="{{ ref.quote }}">{{ ref.at_ms|clock }} ↗</a>
     {% endfor %}
 {% endmacro %}
+{% macro sources(items, speakers) %}
+    {% for ref in items %}
+        <details class="source-note">
+            <summary>Source at {{ ref.at_ms|clock }}{% if speakers.get(ref.id) %} · {{ speakers[ref.id] }}{% endif %}</summary>
+            <blockquote>
+                {{ ref.quote }}
+            </blockquote>
+            <a class="cite" href="/sessions/{{ ref.session_id }}#e-{{ ref.id }}">Read in context ↗</a>
+        </details>
+    {% endfor %}
+{% endmacro %}
+{% macro state_badge(state) -%}
+    <span class="state state-{{ state }}">{{ {'ready':'Ready','processing':'Processing','failed':'Needs attention','capturing':'Awaiting final upload'}.get(state, state|capitalize) }}</span>
+{%- endmacro %}

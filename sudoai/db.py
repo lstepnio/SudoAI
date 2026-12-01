@@ -22,9 +22,13 @@ CREATE INDEX IF NOT EXISTS sessions_owner ON sessions(owner,started_at DESC);
 CREATE TABLE IF NOT EXISTS deleted_sessions(id TEXT PRIMARY KEY, owner TEXT NOT NULL, deleted_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS chunks(session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, track TEXT NOT NULL, seq INTEGER NOT NULL, start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL, mime TEXT NOT NULL, digest TEXT NOT NULL, asset TEXT, PRIMARY KEY(session_id,track,seq));
 CREATE TABLE IF NOT EXISTS moments(id TEXT NOT NULL, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, at_ms INTEGER NOT NULL, text TEXT NOT NULL, bookmarked INTEGER NOT NULL, asset TEXT, digest TEXT NOT NULL, PRIMARY KEY(session_id,id));
+CREATE TABLE IF NOT EXISTS bookmark_frames(session_id TEXT NOT NULL, frame_id TEXT NOT NULL, bookmark_id TEXT NOT NULL, PRIMARY KEY(session_id,frame_id), FOREIGN KEY(session_id,frame_id) REFERENCES moments(session_id,id) ON DELETE CASCADE);
+
 CREATE TABLE IF NOT EXISTS gaps(id TEXT NOT NULL, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, track TEXT NOT NULL, start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL, reason TEXT NOT NULL, PRIMARY KEY(session_id,id));
 CREATE TABLE IF NOT EXISTS evidence(id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, kind TEXT NOT NULL, track TEXT, start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL, speaker TEXT NOT NULL, text TEXT NOT NULL, chunk_seq INTEGER, moment_id TEXT);
 CREATE INDEX IF NOT EXISTS evidence_session ON evidence(session_id,start_ms);
+CREATE INDEX IF NOT EXISTS evidence_moment ON evidence(session_id,moment_id) WHERE moment_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS evidence_audio(evidence_id TEXT NOT NULL REFERENCES evidence(id) ON DELETE CASCADE, seq INTEGER NOT NULL, start_frame INTEGER NOT NULL CHECK(start_frame>=0), end_frame INTEGER NOT NULL CHECK(end_frame>start_frame), PRIMARY KEY(evidence_id,seq));
 CREATE VIRTUAL TABLE IF NOT EXISTS evidence_fts USING fts5(text, tokenize='unicode61 remove_diacritics 2');
 CREATE TRIGGER IF NOT EXISTS evidence_insert AFTER INSERT ON evidence BEGIN INSERT INTO evidence_fts(rowid,text) VALUES(new.rowid,new.text); END;
 CREATE TRIGGER IF NOT EXISTS evidence_delete AFTER DELETE ON evidence BEGIN DELETE FROM evidence_fts WHERE rowid=old.rowid; END;
@@ -34,6 +38,19 @@ CREATE TABLE IF NOT EXISTS imports(owner TEXT NOT NULL, scope TEXT NOT NULL, dig
 CREATE TABLE IF NOT EXISTS usage(id INTEGER PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, operation TEXT NOT NULL, model TEXT NOT NULL, audio_ms INTEGER NOT NULL DEFAULT 0, input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS garbage(asset TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS task_checks(session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,task_id TEXT NOT NULL,PRIMARY KEY(session_id,task_id));
+CREATE TABLE IF NOT EXISTS task_edits(session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, task_id TEXT NOT NULL, text TEXT NOT NULL, owner TEXT NOT NULL, due TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(session_id,task_id));
+CREATE TABLE IF NOT EXISTS live_capture(session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE, enabled INTEGER NOT NULL DEFAULT 0, consent INTEGER NOT NULL DEFAULT 0, held INTEGER NOT NULL DEFAULT 1, revision INTEGER NOT NULL DEFAULT 0, diarize INTEGER NOT NULL DEFAULT 0, profiles TEXT NOT NULL DEFAULT '[]');
+CREATE TABLE IF NOT EXISTS live_transcript(session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,track TEXT NOT NULL,seq INTEGER NOT NULL,start_ms INTEGER NOT NULL,end_ms INTEGER NOT NULL,text TEXT NOT NULL DEFAULT '',state TEXT NOT NULL DEFAULT 'running',lease TEXT NOT NULL,claimed_at INTEGER NOT NULL,segments TEXT NOT NULL DEFAULT '[]',PRIMARY KEY(session_id,track,seq));
+CREATE TABLE IF NOT EXISTS voice_profiles(id TEXT PRIMARY KEY,owner TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,name TEXT NOT NULL,session_id TEXT NOT NULL,track TEXT NOT NULL,seq INTEGER NOT NULL,start_ms INTEGER NOT NULL,end_ms INTEGER NOT NULL,FOREIGN KEY(session_id,track,seq) REFERENCES chunks(session_id,track,seq) ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, name TEXT NOT NULL, UNIQUE(owner,name));
+CREATE TABLE IF NOT EXISTS project_meetings(project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, session_id TEXT NOT NULL UNIQUE REFERENCES sessions(id) ON DELETE CASCADE, PRIMARY KEY(project_id,session_id));
+CREATE TABLE IF NOT EXISTS decision_replacements(
+    project_id TEXT NOT NULL, earlier_session TEXT NOT NULL, earlier_key TEXT NOT NULL,
+    later_session TEXT NOT NULL, later_key TEXT NOT NULL,
+    PRIMARY KEY(project_id,earlier_key),
+    FOREIGN KEY(project_id,earlier_session) REFERENCES project_meetings(project_id,session_id) ON DELETE CASCADE,
+    FOREIGN KEY(project_id,later_session) REFERENCES project_meetings(project_id,session_id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS ask_limits(owner TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,hour INTEGER NOT NULL,n INTEGER NOT NULL,PRIMARY KEY(owner,hour));
 """
 
@@ -130,9 +147,6 @@ class Store:
                     f"UPDATE {table} SET asset=NULL WHERE {where}",
                     (current - 7 * 86400,),
                 )
-            for row in db.execute("SELECT asset FROM garbage").fetchall():
-                self.asset_path(row[0]).unlink(missing_ok=True)
-                db.execute("DELETE FROM garbage WHERE asset=?", (row[0],))
             for table in ("tokens", "auth_flows", "exchanges"):
                 db.execute(f"DELETE FROM {table} WHERE expires<=?", (current,))
             # A crash between a file rename and SQLite commit can leave one unreferenced file.
@@ -159,7 +173,39 @@ class Store:
                         and prefix + path.name not in referenced
                         and path.stat().st_mtime < current - 3600
                     ):
+                        db.execute(
+                            "INSERT OR IGNORE INTO garbage VALUES(?)",
+                            (prefix + path.name,),
+                        )
+        # Reference retirement and orphan discovery must commit before any unlink.
+        # File deletion cannot be rolled back with SQLite. A crash or failed commit
+        # below leaves a durable queue entry, and missing_ok makes retry safe.
+        with self.connect() as db:
+            pending = [row[0] for row in db.execute("SELECT asset FROM garbage")]
+        failed = False
+        for asset in pending:
+            try:
+                with self.connect(write=True) as db:
+                    # Serialize with uploads and recheck references before deleting.
+                    referenced = db.execute(
+                        "SELECT 1 FROM chunks WHERE asset=? UNION SELECT 1 FROM moments WHERE asset=?",
+                        (asset, asset),
+                    ).fetchone()
+                    if referenced is None:
+                        path = self.asset_path(asset)
                         path.unlink(missing_ok=True)
+                        descriptor = os.open(path.parent, os.O_RDONLY)
+                        try:
+                            os.fsync(descriptor)
+                        finally:
+                            os.close(descriptor)
+                    db.execute("DELETE FROM garbage WHERE asset=?", (asset,))
+            except (OSError, sqlite3.Error, ValueError):
+                failed = True
+        if failed:
+            raise RuntimeError(
+                "Media cleanup incomplete; queued assets will be retried."
+            )
 
 
 def session_for(db, owner, sid):

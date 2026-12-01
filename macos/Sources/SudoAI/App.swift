@@ -3,27 +3,63 @@ import CoreAudio
 import SudoCore
 import SwiftUI
 
+struct VoiceReference: Decodable, Identifiable {
+  let id: String
+  let name: String
+  let available: Int
+}
+
 final class CaptureSink: @unchecked Sendable {
   let store: CaptureStore
   private let queue = DispatchQueue(label: "com.majjix.sudoai.spool", qos: .utility)
   private var id: UUID?
   private var origin = 0.0
   private var paused = false
+  private var acceptAfter = 0.0
+  private let clock: () -> Double
   var failure: ((String) -> Void)?
-  init(store: CaptureStore) { self.store = store }
-  func configure(id: UUID?, origin: Double, paused: Bool) {
+  init(
+    store: CaptureStore, clock: @escaping () -> Double = { ProcessInfo.processInfo.systemUptime }
+  ) {
+    self.store = store
+    self.clock = clock
+  }
+  @discardableResult func configure(id: UUID?, origin: Double, paused: Bool) -> Double {
     queue.sync {
+      let boundary = clock()
+      guard boundary.isFinite, origin.isFinite, origin >= 0, boundary >= origin else {
+        self.id = nil
+        self.paused = true
+        return 0
+      }
       self.id = id
       self.origin = origin
       self.paused = paused
+      self.acceptAfter = boundary
+      return boundary
     }
   }
-  func receive(_ pcm: [Int16], rate: Int, track: String) {
-    let now = ProcessInfo.processInfo.systemUptime
+  func receive(_ pcm: [Int16], rate: Int, track: String, endedAt: Double? = nil) {
+    guard rate > 0, !pcm.isEmpty else { return }
+    let now = endedAt ?? clock()
+    guard now.isFinite else { return }
     queue.async {
-      guard let id = self.id, !self.paused else { return }
-      let at = max(0, Int((now - self.origin) * 1000) - pcm.count * 1000 / rate)
-      do { try self.store.append(id, track: track, pcm: pcm, rate: rate, at: at) } catch {
+      guard let id = self.id, !self.paused, now > self.acceptAfter else { return }
+      let began = now - Double(pcm.count) / Double(rate)
+      // The first delivered buffer can span a resume boundary. Discard its paused
+      // prefix rather than backdating those samples into the saved pause gap.
+      let prefix = max(0, (self.acceptAfter - began) * Double(rate))
+      guard prefix.isFinite, prefix < Double(pcm.count) else { return }
+      let skipped = min(pcm.count, Int(ceil(prefix)))
+      guard skipped < pcm.count else { return }
+      let start = max(self.acceptAfter, began + Double(skipped) / Double(rate))
+      let relative = max(0, (start - self.origin) * 1000)
+      guard relative.isFinite, relative < Double(Int.max) else { return }
+      let at = Int(relative)
+      let samples = skipped == 0 ? pcm : Array(pcm.dropFirst(skipped))
+      do { try self.store.append(id, track: track, pcm: samples, rate: rate, at: at) } catch {
+        self.id = nil
+        self.paused = true
         self.failure?(
           "Local storage failed: \(error.localizedDescription). Stop capture and check free space.")
       }
@@ -32,7 +68,7 @@ final class CaptureSink: @unchecked Sendable {
   func drain() { queue.sync {} }
 }
 @MainActor final class Model: ObservableObject {
-  let auth = Auth()
+  let auth: Auth
   let store: CaptureStore
   let sink: CaptureSink
   let uploader: Uploader
@@ -43,6 +79,13 @@ final class CaptureSink: @unchecked Sendable {
   @Published var session: UUID?
   @Published var paused = false
   @Published var title = "Meeting"
+  @Published var holdNewUploads = true
+  @Published var liveTranscription = false
+  @Published var separateSpeakers = false
+  @Published var liveDraft = ""
+  @Published var voiceReferences: [VoiceReference] = []
+  @Published var selectedVoiceProfiles: Set<String> = []
+  @Published var voiceReuseConsent = false
   @Published var micEnabled = true
   @Published var teamsEnabled = false
   @Published var omiEnabled = false
@@ -55,9 +98,16 @@ final class CaptureSink: @unchecked Sendable {
   @Published var omiDevices: [OmiDevice] = []
   @Published var states: [String: String] = [:]
   @Published var levels: [String: Double] = [:]
+  @Published var lastSavedID: UUID?
+  @Published var lastBookmark: String?
+  @Published var showHistory = false
   @Published var history: [Session] = []
+  @Published var syncStatus = ""
+  @Published var uploadingID: UUID?
+  @Published var uploadIssues: [UUID: String] = [:]
   @Published var elapsed = 0
-  @Published var busy = false
+  @Published private var transition = CaptureTransition()
+  var busy: Bool { transition.isBusy }
   @Published var bookmarkText = ""
   private var origin = 0.0
   private var pauseAt = 0
@@ -69,11 +119,15 @@ final class CaptureSink: @unchecked Sendable {
   private var timer: Timer?
   private var retryTask: Task<Void, Never>?
   private var fatalStorageError = false
-  init() {
+  private var activity = CaptureActivity()
+  private let finalization = CaptureFinalization()
+  convenience init() { self.init(root: nil, auth: Auth(), automaticSync: true) }
+  init(root: URL?, auth: Auth, automaticSync: Bool) {
+    self.auth = auth
     do {
       let path = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("SudoAI/Captures")
-      store = try CaptureStore(root: path)
+      store = try CaptureStore(root: root ?? path)
     } catch {
       fatalError("Cannot safely open SudoAI capture storage: \(error.localizedDescription)")
     }
@@ -83,17 +137,21 @@ final class CaptureSink: @unchecked Sendable {
     history = auth.credential.map { store.history(owner: $0.owner, server: $0.server) } ?? []
     sink.failure = { [weak self] message in
       Task { @MainActor in
-        self?.status = message
-        self?.fatalStorageError = true
-        await self?.stop()
+        self?.haltForStorageFailure(message)
       }
     }
-    mic.receive = { [weak self] pcm, rate in self?.audio(pcm, rate: rate, track: "mic") }
+    mic.receive = { [weak self] pcm, rate, endedAt in
+      self?.audio(pcm, rate: rate, track: "mic", endedAt: endedAt)
+    }
     teams.receive = { [weak self] pcm, rate in self?.audio(pcm, rate: rate, track: "system") }
     omi.found = { [weak self] devices in Task { @MainActor in self?.omiDevices = devices } }
     omi.receive = { [weak self] pcm, rate in self?.audio(pcm, rate: rate, track: "omi") }
     teams.status = { [weak self] text in
-      Task { @MainActor in self?.setSourceStatus("system", text) }
+      let capturedAt = ProcessInfo.processInfo.systemUptime
+      Task { @MainActor in
+        guard let self, self.activity.accepts("system", endedAt: capturedAt) else { return }
+        self.setSourceStatus("system", text)
+      }
     }
     omi.status = { [weak self] text in
       Task { @MainActor in
@@ -129,6 +187,7 @@ final class CaptureSink: @unchecked Sendable {
     timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
       Task { @MainActor in self?.tick() }
     }
+    guard automaticSync else { return }
     retryTask = Task { [weak self] in
       var delay: UInt64 = 5
       while !Task.isCancelled {
@@ -136,18 +195,22 @@ final class CaptureSink: @unchecked Sendable {
         guard let self else { return }
         if let c = self.auth.credential {
           let result = await self.uploader.run(c)
-          self.status = result
+          guard self.auth.credential?.owner == c.owner, self.auth.credential?.server == c.server else { continue }
+          self.syncStatus = result
+          await self.refreshLiveDraft(c)
           self.refresh()
           delay = result == "Uploads up to date" ? 15 : min(300, delay * 2)
         }
       }
     }
   }
-  nonisolated private func audio(_ pcm: [Int16], rate: Int, track: String) {
-    sink.receive(pcm, rate: rate, track: track)
+  nonisolated private func audio(_ pcm: [Int16], rate: Int, track: String, endedAt: Double? = nil) {
+    let capturedAt = endedAt ?? ProcessInfo.processInfo.systemUptime
+    sink.receive(pcm, rate: rate, track: track, endedAt: capturedAt)
     let sum = pcm.reduce(0.0) { $0 + pow(Double($1) / 32768, 2) }
     let level = min(1, sqrt(sum / Double(max(1, pcm.count))) * 5)
     Task { @MainActor in
+      guard self.activity.accepts(track, endedAt: capturedAt) else { return }
       let now = ProcessInfo.processInfo.systemUptime
       self.lastAudio[track] = now
       guard now - (self.lastUpdate[track] ?? 0) > 0.15 else { return }
@@ -161,6 +224,11 @@ final class CaptureSink: @unchecked Sendable {
   }
   var offset: Int { max(0, Int((ProcessInfo.processInfo.systemUptime - origin) * 1000)) }
   private func tick() {
+    Task {
+      let (id, issues) = await uploader.progress
+      if uploadingID != id { uploadingID = id }
+      if uploadIssues != issues { uploadIssues = issues }
+    }
     if let session {
       if store.history().first(where: { $0.id == session })?.retired == true {
         status = "This session was deleted on the service; capture stopped"
@@ -170,11 +238,57 @@ final class CaptureSink: @unchecked Sendable {
       elapsed = offset / 1000
       if !paused {
         for (track, on) in [("mic", micEnabled), ("system", teamsEnabled), ("omi", omiEnabled)]
-        where on && ProcessInfo.processInfo.systemUptime - (lastAudio[track] ?? origin) > 5 {
+        where on && gapStarts[track] == nil && ProcessInfo.processInfo.systemUptime - (lastAudio[track] ?? origin) > 5 {
           setSourceStatus(track, "No samples; capture gap")
         }
       }
     }
+  }
+  func resetLiveConsent() {
+    guard session == nil else { return }
+    liveTranscription = false
+    separateSpeakers = false
+    voiceReuseConsent = false
+    selectedVoiceProfiles = []
+    voiceReferences = []
+    liveDraft = ""
+  }
+  func loadVoiceReferences() async {
+    guard session == nil, let credential = auth.credential,
+      let url = URL(string: credential.server + "/api/v1/voice-profiles") else { return }
+    var request = URLRequest(url: url)
+    request.setValue("Bearer \(credential.token)", forHTTPHeaderField: "Authorization")
+    do {
+      let (data, response) = try await HTTP.session.data(for: request)
+      guard session == nil, auth.credential?.owner == credential.owner,
+        auth.credential?.server == credential.server,
+        (response as? HTTPURLResponse)?.statusCode == 200 else { return }
+      voiceReferences = try JSONDecoder().decode([VoiceReference].self, from: data).filter { $0.available != 0 }
+    } catch { status = "Voice references unavailable; recording can continue without references" }
+  }
+  func refreshLiveDraft(_ credential: Credential) async {
+    guard let id = session, liveTranscription,
+      store.uploadAllowed(id, owner: credential.owner, server: credential.server),
+      let url = URL(string: credential.server + "/api/v1/sessions/\(id)/live") else { return }
+    var request = URLRequest(url: url)
+    request.setValue("Bearer \(credential.token)", forHTTPHeaderField: "Authorization")
+    do {
+      let (data, response) = try await HTTP.session.data(for: request)
+      guard session == id, auth.credential?.owner == credential.owner,
+        auth.credential?.server == credential.server,
+        (response as? HTTPURLResponse)?.statusCode == 200,
+        let result = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+        let rows = result["segments"] as? [[String: Any]] else { return }
+      liveDraft = rows.map { row in
+        let source = (row["speaker"] as? [String: Any])?["label"] as? String ?? "Audio"
+        if let turns = row["segments"] as? [[String: Any]], !turns.isEmpty {
+          let aligned = turns.allSatisfy { $0["text_source"] as? String == "speech_transcription" }
+          let prefix = aligned ? "" : "\(source) transcript: \(row["text"] as? String ?? "")\nSpeaker-model wording:\n"
+          return prefix + turns.map { "\(source) / \($0["label"] as? String ?? "Unknown"): \($0["text"] as? String ?? "")" }.joined(separator: "\n")
+        }
+        return "\(source): \(row["text"] as? String ?? "")"
+      }.joined(separator: "\n")
+    } catch { /* Capture and upload continue if preview polling is offline. */ }
   }
   func refresh() {
     history = auth.credential.map { store.history(owner: $0.owner, server: $0.server) } ?? []
@@ -188,20 +302,16 @@ final class CaptureSink: @unchecked Sendable {
       status = "Choose at least one source"
       return
     }
-    busy = true
-    defer { busy = false }
+    guard !liveTranscription || !holdNewUploads else {
+      status = "Release new upload Hold before consenting to live transcription"
+      return
+    }
+    let operation = transition.begin()
+    defer { transition.end(operation) }
     do {
-      let id = try store.begin(
-        owner: credential.owner, server: credential.server, title: title.isEmpty ? "Meeting" : title
-      )
-      session = id
-      origin = ProcessInfo.processInfo.systemUptime
-      elapsed = 0
-      paused = false
-      fatalStorageError = false
-      lastAudio = [:]
-      sink.configure(id: id, origin: origin, paused: false)
+      let id = try beginLocalRecording(credential)
       if micEnabled { await enableMic(true) }
+      guard session == id else { return }
       if teamsEnabled { enableTeams(true) }
       if omiEnabled { enableOmi(true) }
       if screenEnabled { screen.choose() }
@@ -209,18 +319,53 @@ final class CaptureSink: @unchecked Sendable {
       refresh()
     } catch { status = error.localizedDescription }
   }
+  func beginLocalRecording(_ credential: Credential) throws -> UUID {
+    liveDraft = ""
+    let id = try store.begin(
+      owner: credential.owner, server: credential.server,
+      title: title.isEmpty ? "Meeting" : title,
+      holdUploads: holdNewUploads, liveTranscription: liveTranscription,
+      separateSpeakers: separateSpeakers,
+      voiceProfiles: separateSpeakers && voiceReuseConsent ? Array(selectedVoiceProfiles).sorted() : []
+    )
+    session = id
+    lastSavedID = nil
+    lastBookmark = nil
+    bookmarkText = ""
+    origin = ProcessInfo.processInfo.systemUptime
+    elapsed = 0
+    paused = false
+    fatalStorageError = false
+    states = [:]
+    lastAudio = [:]
+    let boundary = sink.configure(id: id, origin: origin, paused: false)
+    activity.start(at: boundary)
+    return id
+  }
   func stop() async {
+    if finalization.running {
+      await finalization.wait()
+      return
+    }
     guard let id = session else { return }
-    busy = true
-    defer { busy = false }
-    let duration = offset
+    finalization.begin()
+    let operation = transition.begin()
+    defer {
+      transition.end(operation)
+      finalization.finish()
+    }
+    // Close the session and audio gate before the first suspension. Source
+    // controls cannot reopen capture while asynchronous screen cleanup runs.
+    let boundary = sink.configure(id: nil, origin: origin, paused: true)
+    let duration = max(0, Int((boundary - origin) * 1000))
+    session = nil
+    activity.stop()
     mic.stop()
     teams.stop()
     omi.release()
     screenEnabled = false
     await screen.stop()
     sink.drain()
-    sink.configure(id: nil, origin: origin, paused: true)
     do {
       if paused {
         for track in pauseTracks {
@@ -233,7 +378,13 @@ final class CaptureSink: @unchecked Sendable {
           reason: gapReasons[track] ?? "Source unavailable")
       }
       try store.finish(id, duration: duration)
-      if !fatalStorageError { status = "Saved locally; queued for upload" }
+      if store.history().first(where: { $0.id == id })?.retired == true {
+        status = "Deleted from library · Capture stopped"
+      } else if !fatalStorageError {
+        lastSavedID = id
+        showHistory = true
+        status = holdNewUploads ? "Saved on this Mac · Upload on hold" : "Saved on this Mac · Upload enabled"
+      }
     } catch { status = "Local save error: \(error.localizedDescription)" }
     session = nil
     paused = false
@@ -241,34 +392,58 @@ final class CaptureSink: @unchecked Sendable {
     gapStarts = [:]
     gapReasons = [:]
     levels = [:]
+    resetLiveConsent()
     refresh()
   }
   var enabledTracks: [String] {
     [("mic", micEnabled), ("system", teamsEnabled), ("omi", omiEnabled), ("screen", screenEnabled)]
       .filter { $0.1 }.map { $0.0 }
   }
+  private func haltForStorageFailure(_ message: String) {
+    status = message
+    fatalStorageError = true
+    sink.configure(id: nil, origin: origin, paused: true)
+    activity.stop()
+    Task { await stop() }
+  }
   func togglePause() {
-    guard let id = session else { return }
+    guard let id = session, !busy, !fatalStorageError else { return }
     paused.toggle()
-    sink.configure(id: id, origin: origin, paused: paused)
+    let boundary = sink.configure(id: id, origin: origin, paused: paused)
+    let boundaryOffset = max(0, Int((boundary - origin) * 1000))
+    activity.setPaused(paused, at: boundary)
     screen.setPaused(paused)
     if paused {
-      pauseAt = offset
+      pauseAt = boundaryOffset
       pauseTracks = enabledTracks
-      try? store.flush(id)
-      status = "Paused; elapsed timeline continues"
-    } else {
-      for track in pauseTracks {
-        try? store.gap(id, track: track, start: pauseAt, end: offset, reason: "Paused by user")
+      do {
+        try store.flush(id)
+        status = "Paused; elapsed timeline continues"
+      } catch {
+        haltForStorageFailure(
+          "Cannot save pause boundary. Recording stopped; local files retained.")
       }
-      status = "Recording locally"
+    } else {
+      do {
+        for track in pauseTracks {
+          try store.gap(
+            id, track: track, start: pauseAt, end: boundaryOffset, reason: "Paused by user")
+        }
+        status = "Recording locally"
+      } catch {
+        haltForStorageFailure(
+          "Cannot save resume boundary. Recording stopped; local files retained.")
+      }
     }
   }
   func bookmark() {
     guard let id = session else { return }
     do {
-      try store.moment(
-        id, at: offset, text: bookmarkText.isEmpty ? "Bookmark" : bookmarkText, bookmark: true)
+      let at = offset
+      let name = bookmarkText.trimmingCharacters(in: .whitespacesAndNewlines)
+      let label = name.isEmpty ? "Bookmark" : name
+      try store.moment(id, at: at, text: label, bookmark: true)
+      lastBookmark = String(format: "%d:%02d", at / 60_000, at / 1000 % 60) + " · " + label
       bookmarkText = ""
       status = "Bookmark saved"
       refresh()
@@ -289,13 +464,22 @@ final class CaptureSink: @unchecked Sendable {
     }
   }
   func enableMic(_ on: Bool) async {
+    guard !busy || session != nil else { return }
     micEnabled = on
-    guard session != nil else { return }
+    guard let expectedSession = session else { return }
+    let token = activity.setEnabled("mic", enabled: on, at: ProcessInfo.processInfo.systemUptime)
     if on {
+      guard let token else { return }
+      let request = mic.prepareStart()
       do {
-        try await mic.start(device: selectedMic == 0 ? nil : selectedMic)
+        try await mic.start(device: selectedMic == 0 ? nil : selectedMic, request: request)
+        guard session == expectedSession, activity.isCurrent("mic", token: token) else { return }
         states["mic"] = "Waiting for microphone"
-      } catch { setSourceStatus("mic", error.localizedDescription) }
+      } catch {
+        guard session == expectedSession, activity.isCurrent("mic", token: token) else { return }
+        activity.setEnabled("mic", enabled: false, at: ProcessInfo.processInfo.systemUptime)
+        setSourceStatus("mic", error.localizedDescription)
+      }
     } else {
       mic.stop()
       sink.drain()
@@ -304,13 +488,18 @@ final class CaptureSink: @unchecked Sendable {
     }
   }
   func enableTeams(_ on: Bool) {
+    guard !busy || session != nil else { return }
     teamsEnabled = on
     guard session != nil else { return }
+    activity.setEnabled("system", enabled: on, at: ProcessInfo.processInfo.systemUptime)
     if on {
       do {
         try teams.start()
         states["system"] = "Waiting for Teams audio"
-      } catch { setSourceStatus("system", error.localizedDescription) }
+      } catch {
+        activity.setEnabled("system", enabled: false, at: ProcessInfo.processInfo.systemUptime)
+        setSourceStatus("system", error.localizedDescription)
+      }
     } else {
       teams.stop()
       sink.drain()
@@ -318,12 +507,18 @@ final class CaptureSink: @unchecked Sendable {
       setSourceStatus("system", "Teams capture muted by user")
     }
   }
-  func connectOmi(_ id: UUID) { omi.connect(id) }
+  func connectOmi(_ id: UUID) {
+    guard !busy, session != nil, omiEnabled else { return }
+    omi.connect(id)
+  }
   func enableOmi(_ on: Bool) {
+    guard !busy || session != nil else { return }
     omiEnabled = on
     guard session != nil else { return }
+    activity.setEnabled("omi", enabled: on, at: ProcessInfo.processInfo.systemUptime)
     if on {
       do { try omi.claim() } catch {
+        activity.setEnabled("omi", enabled: false, at: ProcessInfo.processInfo.systemUptime)
         omi.release()
         setSourceStatus("omi", error.localizedDescription)
         omiStatus = error.localizedDescription
@@ -336,6 +531,7 @@ final class CaptureSink: @unchecked Sendable {
     }
   }
   func enableScreen(_ on: Bool) async {
+    guard !busy || session != nil else { return }
     screenEnabled = on
     if on, session != nil {
       screen.choose()
@@ -346,150 +542,30 @@ final class CaptureSink: @unchecked Sendable {
   }
   func sync() async {
     guard let c = auth.credential else { return }
-    status = await uploader.run(c)
+    let result = await uploader.run(c)
+    guard auth.credential?.owner == c.owner, auth.credential?.server == c.server else { return }
+    syncStatus = result
     refresh()
+  }
+  func setUploadHeld(_ s: Session, held: Bool) {
+    guard let c = auth.credential else {
+      status = "Sign in to change upload hold"
+      return
+    }
+    do {
+      try store.setUploadHeld(s.id, held: held, owner: c.owner, server: c.server)
+      syncStatus =
+        held
+        ? "Upload held on this Mac. In-flight requests cannot be recalled."
+        : "Selected recording released for upload; other holds remain in place."
+      refresh()
+    } catch {
+      syncStatus =
+        "Upload hold unchanged: recording must be closed, pending and owned by this account/service"
+    }
   }
   func open(_ s: Session) { NSWorkspace.shared.open(URL(string: s.server + "/sessions/\(s.id)")!) }
   func folder() { NSWorkspace.shared.open(store.root) }
-}
-struct MainView: View {
-  @ObservedObject var model: Model
-  @ObservedObject var auth: Auth
-  var body: some View {
-    VStack(alignment: .leading, spacing: 12) {
-      HStack {
-        Text("SudoAI").font(.title2.bold())
-        Spacer()
-        if model.session != nil {
-          Text(String(format: "%02d:%02d", model.elapsed / 60, model.elapsed % 60))
-            .monospacedDigit().foregroundStyle(model.paused ? .orange : .red)
-        }
-      }
-      if model.session == nil { TextField("Meeting title", text: $model.title) }
-      Toggle(
-        "Microphone / headset",
-        isOn: Binding(
-          get: { model.micEnabled }, set: { value in Task { await model.enableMic(value) } }))
-      Picker("Input", selection: $model.selectedMic) {
-        Text("Current default input").tag(AudioObjectID(0))
-        ForEach(model.devices) { Text($0.name).tag($0.id) }
-      }.disabled(model.session != nil)
-      sourceMeter("mic")
-      Toggle(
-        "Microsoft Teams output",
-        isOn: Binding(get: { model.teamsEnabled }, set: { model.enableTeams($0) }))
-      sourceMeter("system")
-      Toggle(
-        "Omi direct Bluetooth",
-        isOn: Binding(get: { model.omiEnabled }, set: { model.enableOmi($0) }))
-      if model.omiEnabled {
-        Text(
-          "Disconnect stock Omi and phone first. This Mac owns the BLE connection until you switch this off or stop."
-        ).font(.caption).foregroundStyle(.secondary)
-        Text(model.omiStatus).font(.caption)
-        ForEach(model.omiDevices) { device in
-          Button("Connect \(device.name) (\(device.id.uuidString.suffix(4)))") {
-            model.connectOmi(device.id)
-          }
-        }
-        sourceMeter("omi")
-      }
-      Toggle(
-        "Screen moments + local OCR",
-        isOn: Binding(
-          get: { model.screenEnabled }, set: { value in Task { await model.enableScreen(value) } }))
-      if model.screenEnabled {
-        Text(model.screenStatus).font(.caption)
-        if model.session != nil {
-          Button("Choose window or display") { Task { await model.enableScreen(true) } }
-        }
-      }
-      HStack {
-        if model.session == nil {
-          Button("Start recording") { Task { await model.start() } }.buttonStyle(.borderedProminent)
-            .disabled(auth.credential == nil || model.busy)
-        } else {
-          Button(model.paused ? "Resume" : "Pause") { model.togglePause() }
-          Button("Stop & save") { Task { await model.stop() } }.tint(.red)
-        }
-        Spacer()
-        Button("Sync") { Task { await model.sync() } }
-      }.disabled(model.busy)
-      if model.session != nil {
-        HStack {
-          TextField("Bookmark note", text: $model.bookmarkText)
-          Button {
-            model.bookmark()
-          } label: {
-            Image(systemName: "bookmark.fill")
-          }
-        }
-      }
-      Text(model.status).font(.caption).textSelection(.enabled)
-      Divider()
-      DisclosureGroup("History (\(model.history.count))") {
-        ScrollView {
-          VStack(alignment: .leading, spacing: 8) {
-            ForEach(model.history) { s in
-              HStack {
-                VStack(alignment: .leading) {
-                  Text(s.title)
-                  Text(
-                    "\(s.started.formatted(date:.abbreviated,time:.shortened)) · \(s.retired == true ? "Deleted on service" : "\(s.pending) pending") · \(s.duration/1000)s"
-                  ).font(.caption).foregroundStyle(.secondary)
-                  if s.owner != auth.credential?.owner || s.server != auth.credential?.server {
-                    Text("Waiting for original account").font(.caption).foregroundStyle(.orange)
-                  }
-                }
-                Spacer()
-                Button("Open") { model.open(s) }
-              }
-            }
-          }
-        }.frame(maxHeight: 170)
-        Button("Show local files") { model.folder() }
-      }
-      DisclosureGroup("Account & service") {
-        VStack(alignment: .leading) {
-          TextField("HTTPS service", text: $auth.server).disabled(model.session != nil)
-          Text(auth.status).font(.caption)
-          HStack {
-            Button("Sign in") { auth.signIn() }.disabled(model.session != nil)
-            if auth.credential != nil {
-              Button("Sign out") {
-                Task {
-                  await auth.signOut()
-                  model.refresh()
-                }
-              }.disabled(model.session != nil)
-            }
-            Button("Open library") {
-              if let url = try? auth.validatedServer() { NSWorkspace.shared.open(url) }
-            }
-          }
-        }
-      }
-      HStack {
-        Text("Sources remain separate. System defaults stay unchanged.").font(.caption2)
-          .foregroundStyle(.secondary)
-        Spacer()
-        Button("Quit") {
-          Task {
-            await model.stop()
-            NSApp.terminate(nil)
-          }
-        }
-      }
-    }.padding(18).frame(width: 430)
-  }
-  @ViewBuilder func sourceMeter(_ track: String) -> some View {
-    if model.session != nil {
-      HStack {
-        ProgressView(value: model.levels[track] ?? 0).frame(width: 100)
-        Text(model.states[track] ?? "Off").font(.caption).lineLimit(2)
-      }
-    }
-  }
 }
 final class Delegate: NSObject, NSApplicationDelegate {
   var model: Model?
@@ -503,7 +579,7 @@ final class Delegate: NSObject, NSApplicationDelegate {
     }
   }
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-    guard let model, model.session != nil else { return .terminateNow }
+    guard let model, model.session != nil || model.busy else { return .terminateNow }
     Task { @MainActor in
       await model.stop()
       sender.reply(toApplicationShouldTerminate: true)
@@ -515,12 +591,19 @@ final class Delegate: NSObject, NSApplicationDelegate {
   @NSApplicationDelegateAdaptor(Delegate.self) var delegate
   @StateObject private var model = Model()
   var body: some Scene {
+    Window("SudoAI controls", id: "controls") {
+      MainView(model: model, auth: model.auth)
+          .onAppear { delegate.model = model }
+        .frame(minWidth: 420, minHeight: 390)
+    }.defaultSize(width: 480, height: 540)
     MenuBarExtra {
-      MainView(model: model, auth: model.auth).onAppear { delegate.model = model }
+      RecorderMenu(model: model, auth: model.auth)
+        .onAppear { delegate.model = model }
     } label: {
       Image(
         systemName: model.session == nil
           ? "waveform.circle" : (model.paused ? "pause.circle.fill" : "record.circle.fill"))
-    }.menuBarExtraStyle(.window)
+        .accessibilityLabel(model.session == nil ? "SudoAI recorder" : (model.paused ? "SudoAI paused" : "SudoAI recording"))
+    }.menuBarExtraStyle(.menu)
   }
 }

@@ -36,6 +36,7 @@ class CaptureService : Service() {
     private val chunks = ConcurrentHashMap<String, PcmChunks>()
     private val gaps = ConcurrentHashMap<String, Pair<Long, String>>()
     private val statuses = ConcurrentHashMap<String, String>()
+    private val samples = ConcurrentHashMap<String, Pair<Long, Int>>()
     private val silenced = ConcurrentHashMap.newKeySet<String>()
     private var projection: MediaProjection? = null
     @Volatile private var projectionLive = false
@@ -46,7 +47,7 @@ class CaptureService : Service() {
     private var lastScreen = 0L
     private var lastHash = ""
     private var ocrBusy = false
-    private var bookmark = false
+    private var bookmark: String? = null
     private var screenEnabled = false
     private var playbackEnabled = false
     private var micEnabled = true
@@ -87,7 +88,7 @@ class CaptureService : Service() {
         when (intent?.action) {
             "stop" -> stopCapture()
             "pause" -> togglePause()
-            "bookmark" -> addBookmark()
+            "bookmark" -> addBookmark(intent.getStringExtra("note"))
             "connect" ->
                 if (running && omiEnabled)
                     runCatching { omi?.connect() }
@@ -162,7 +163,7 @@ class CaptureService : Service() {
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentTitle(if (paused) "SudoAI paused" else "SudoAI recording")
             .setContentText(
-                "${now()/1000}s • ${statuses.entries.joinToString { "${it.key}: ${it.value}" }}"
+                "${elapsedLabel()} · ${statuses.entries.joinToString { "${sourceLabel(it.key)} · ${it.value}" }}"
             )
             .setContentIntent(
                 PendingIntent.getActivity(
@@ -176,7 +177,7 @@ class CaptureService : Service() {
             .setOnlyAlertOnce(true)
             .addAction(action(if (paused) "Resume" else "Pause", "pause", 1))
             .addAction(action("Bookmark", "bookmark", 2))
-            .addAction(action("Stop", "stop", 3))
+            .addAction(action("Stop & save", "stop", 3))
             .build()
     }
 
@@ -198,7 +199,12 @@ class CaptureService : Service() {
         started = SystemClock.elapsedRealtime()
         startForeground(10, notification(), type)
         dir = store.create(intent.getStringExtra("title")?.ifBlank { "Meeting" } ?: "Meeting")
+        lastSavedId = null
+        lastBookmark = null
+        sourceReadings = emptyList()
         activeId = dir!!.name
+        snapshotOwner = store.owner
+        snapshotServer = store.base
         running = true
         active = true
         wake =
@@ -228,7 +234,7 @@ class CaptureService : Service() {
                     { pcm ->
                         if (running && !paused) {
                             gapEnd("omi")
-                            writer("omi").append(pcm)
+                            writeAudio("omi", pcm)
                         }
                     },
                     { reason ->
@@ -274,6 +280,14 @@ class CaptureService : Service() {
 
     private fun writer(track: String) =
         chunks.getOrPut(track) { PcmChunks(store, dir!!, track, ::now) }
+
+    private fun writeAudio(track: String, pcm: ByteArray) {
+        writer(track).append(pcm)
+        val timestamp = SystemClock.elapsedRealtime()
+        if (timestamp - (samples[track]?.first ?: 0L) >= 120) {
+            samples[track] = timestamp to signalBars(pcm)
+        }
+    }
 
     private fun startAudio(track: String) {
         try {
@@ -366,7 +380,7 @@ class CaptureService : Service() {
                                 track !in silenced &&
                                 !(track == "playback" && (!projectionLive || gaps[track] != null))
                         )
-                            writer(track).append(buffer.copyOf(count))
+                            writeAudio(track, buffer.copyOf(count))
                     }
                 } catch (e: Exception) {
                     if (running) gapStart(track, e.message ?: "Audio interrupted")
@@ -421,6 +435,7 @@ class CaptureService : Service() {
         } else {
             gaps.entries.filter { it.value.second == "Paused by user" }.forEach { gapEnd(it.key) }
             silenced.forEach { gapStart(it, "Android silenced this input") }
+            gaps.forEach { (track, gap) -> statuses[track] = gap.second }
         }
         for (track in listOf("screen", "playback")) {
             if ((track == "screen" && screenEnabled) || (track == "playback" && playbackEnabled)) {
@@ -447,7 +462,7 @@ class CaptureService : Service() {
                         !running ||
                             projectionInterruption(projectionLive, locked, paused) != null ||
                             ocrBusy ||
-                            (!bookmark && now() - lastScreen < 15000)
+                            (bookmark == null && now() - lastScreen < 15000)
                     )
                         return@setOnImageAvailableListener
                     val plane = image.planes[0]
@@ -460,7 +475,7 @@ class CaptureService : Service() {
                     lastScreen = at
                     ocrBusy = true
                     val marked = bookmark
-                    bookmark = false
+                    bookmark = null
                     recognizer!!
                         .process(InputImage.fromBitmap(bitmap, 0))
                         .addOnSuccessListener { result ->
@@ -478,7 +493,7 @@ class CaptureService : Service() {
                                         .trim()
                                         .toByteArray()
                                 )
-                            if ((text.isNotBlank() && hash != lastHash) || marked) {
+                            if ((text.isNotBlank() && hash != lastHash) || marked != null) {
                                 val jpg = ByteArrayOutputStream()
                                 bitmap.compress(Bitmap.CompressFormat.JPEG, 65, jpg)
                                 dir?.let {
@@ -486,8 +501,9 @@ class CaptureService : Service() {
                                         it,
                                         at,
                                         text.ifBlank { "Screen bookmark" },
-                                        marked,
+                                        marked != null,
                                         jpg.toByteArray(),
+                                        marked,
                                     )
                                 }
                                 lastHash = hash
@@ -540,18 +556,26 @@ class CaptureService : Service() {
         }
     }
 
-    private fun addBookmark() {
+    private fun addBookmark(note: String?) {
+        val session = dir ?: return
         if (!running) return
-        if (
-            screenEnabled &&
-                projectionLive &&
-                !locked &&
-                projection != null &&
-                gaps["screen"] == null
-        ) {
-            bookmark = true
-            lastScreen = 0
-        } else dir?.let { store.moment(it, now(), "Bookmark", true) }
+        val at = now()
+        val label = note.orEmpty().trim().take(300).ifBlank { "Bookmark" }
+        // Save the marker at button time, even if the next screen frame or OCR never arrives.
+        runCatching { store.moment(session, at, label, true) }
+            .onSuccess { id ->
+                lastBookmark =
+                    "Bookmark saved · " +
+                        android.text.format.DateUtils.formatElapsedTime(at / 1000) +
+                        (if (label == "Bookmark") "" else " · " + label)
+                if (
+                    screenEnabled && projectionLive && !paused && !locked && gaps["screen"] == null
+                ) {
+                    bookmark = id
+                    lastScreen = 0
+                }
+            }
+            .onFailure { lastBookmark = "Bookmark could not be saved: " + it.localizedMessage }
     }
 
     private val ticker =
@@ -568,11 +592,42 @@ class CaptureService : Service() {
             }
         }
 
+    private fun elapsedLabel() = android.text.format.DateUtils.formatElapsedTime(now() / 1000L)
+
+    private fun sourceLabel(key: String) =
+        when (key) {
+            "mic" -> "Phone microphone"
+            "omi" -> "Omi microphone"
+            "playback" -> "App audio"
+            "screen" -> "Screen moments"
+            else -> key
+        }
+
     private fun publish() {
+        if (!running) return
+        val timestamp = SystemClock.elapsedRealtime()
+        sourceReadings =
+            listOf("mic", "omi", "playback", "screen").mapNotNull { track ->
+                val status = statuses[track] ?: return@mapNotNull null
+                val sample =
+                    samples[track]?.takeIf {
+                        !paused && track !in gaps.keys && timestamp - it.first < 1800
+                    }
+                val bars = if (track == "screen") null else sample?.second ?: 0
+                val description =
+                    when {
+                        paused -> "Paused"
+                        sample != null && sample.second == 0 -> "Quiet signal"
+                        sample != null -> "Receiving audio"
+                        track != "screen" && track !in gaps.keys -> "Waiting for audio"
+                        else -> status
+                    }
+                SourceReading(sourceLabel(track), description, bars)
+            }
         snapshot =
             (if (paused) "Paused" else "Recording") +
-                " • ${now()/1000}s\n" +
-                statuses.entries.joinToString("\n") { "${it.key}: ${it.value}" }
+                " · ${elapsedLabel()}\n" +
+                statuses.entries.joinToString("\n") { "${sourceLabel(it.key)} · ${it.value}" }
         if (running) getSystemService(NotificationManager::class.java).notify(10, notification())
     }
 
@@ -611,16 +666,22 @@ class CaptureService : Service() {
                     workers.awaitTermination(10, java.util.concurrent.TimeUnit.SECONDS)
                     chunks.values.forEach { it.flush() }
                     gaps.keys.toList().forEach { gapEnd(it, duration) }
-                    dir?.let { store.close(it, duration) }
-                    store.executor.execute { runCatching { store.sync() } }
+                    val session = requireNotNull(dir)
+                    store.close(session, duration)
+                    val saved = !store.manifest(session).optBoolean("deleted")
+                    if (saved) store.executor.execute { runCatching { store.sync() } }
+                    saved
                 }
                 handler.post {
+                    if (result.getOrNull() == true) lastSavedId = dir?.name
                     finalized = true
                     snapshot =
-                        if (result.isSuccess)
-                            "Stopped. Audio saved locally; uploads retry automatically."
-                        else
-                            "Local save interrupted: ${result.exceptionOrNull()?.message}. Keep app data for recovery."
+                        when (result.getOrNull()) {
+                            true -> "Saved on this phone · Uploads retry automatically."
+                            false -> "Deleted from library · Capture stopped"
+                            null ->
+                                "Local save interrupted: ${result.exceptionOrNull()?.message}. Keep app data for recovery."
+                        }
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     // Never tear down a service record with a newer command still queued.
                     stopSelfResult(lastCommandId)
@@ -641,8 +702,44 @@ class CaptureService : Service() {
 
     companion object {
         @Volatile internal var rejectedStarts = 0L
+        @Volatile
+        internal var sourceReadings: List<SourceReading> = emptyList()
+            private set
+
+        @Volatile
+        var lastSavedId: String? = null
+            private set
+
+        @Volatile
+        var lastBookmark: String? = null
+            private set
+
         @Volatile var active = false
         @Volatile var activeId: String? = null
+        @Volatile
+        var snapshotOwner: String? = null
+            private set
+
+        @Volatile
+        var snapshotServer: String? = null
+            private set
+
         @Volatile var snapshot = "Ready"
     }
+}
+
+internal data class SourceReading(val label: String, val status: String, val bars: Int?)
+
+// PCM16 little-endian. Scale RMS logarithmically over the display's 54 dB range.
+internal fun signalBars(pcm: ByteArray): Int {
+    val count = pcm.size / 2
+    if (count == 0) return 0
+    var sum = 0.0
+    for (i in 0 until count) {
+        val value = ((pcm[i * 2].toInt() and 255) or (pcm[i * 2 + 1].toInt() shl 8)) / 32768.0
+        sum += value * value
+    }
+    if (sum == 0.0) return 0
+    val db = 10 * kotlin.math.log10(sum / count)
+    return kotlin.math.ceil((db + 54) * 12 / 54).toInt().coerceIn(0, 12)
 }

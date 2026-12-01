@@ -11,8 +11,11 @@ from pydantic import BaseModel, Field, field_validator
 
 from .auth import principal
 from .db import canonical, digest, session_for, uid
+from .live import router as live_router
+from .recognition import AudioChunk, AudioSpan, render_spans
 
 router = APIRouter(prefix="/api/v1")
+router.include_router(live_router)
 TRACKS = {"mic", "system", "omi", "playback", "import"}
 MIME = {
     "audio/wav",
@@ -45,6 +48,7 @@ class Moment(BaseModel):
     at_ms: int = Field(ge=0, le=MAX_MS)
     text: str = Field(default="", max_length=35000)
     bookmarked: bool = False
+    bookmark_id: UUID | None = None
     image_base64: str | None = Field(default=None, max_length=2800000)
 
 
@@ -86,24 +90,37 @@ def check_audio(body, mime):
         raise HTTPException(422, "Audio header does not match the content type")
 
 
-def queue_processing(db, sid):
+def queue_processing(db, sid, skip_speech_tracks=()):
     row = db.execute("SELECT revision FROM sessions WHERE id=?", (sid,)).fetchone()
     revision = row[0]
     imported = db.execute(
         "SELECT 1 FROM imports WHERE session_id=? AND kind='vtt'", (sid,)
     ).fetchone()
     if not imported:
-        db.execute(
-            """INSERT OR IGNORE INTO jobs(session_id,kind,track,seq,revision)
-                      SELECT c.session_id,'speech',c.track,c.seq,? FROM chunks c WHERE c.session_id=?
-                      AND NOT EXISTS(SELECT 1 FROM evidence e WHERE e.session_id=c.session_id AND e.track=c.track AND e.chunk_seq=c.seq)""",
-            (revision, sid),
-        )
+        existing = {
+            r[0]
+            for r in db.execute(
+                "SELECT DISTINCT track FROM jobs WHERE session_id=? AND revision=? AND kind='speech'",
+                (sid, revision),
+            )
+        }
+        for (track,) in db.execute(
+            "SELECT DISTINCT track FROM chunks WHERE session_id=?", (sid,)
+        ):
+            if track not in existing and track not in skip_speech_tracks:
+                db.execute(
+                    "INSERT OR IGNORE INTO jobs(session_id,kind,track,seq,revision) VALUES(?,'speech',?,-1,?)",
+                    (sid, track, revision),
+                )
     db.execute(
         "INSERT OR IGNORE INTO jobs(session_id,kind,revision) VALUES(?,'summary',?)",
         (sid, revision),
     )
-    db.execute("UPDATE sessions SET state='processing',error=NULL WHERE id=?", (sid,))
+    db.execute(
+        """UPDATE sessions SET state='processing',error=NULL WHERE id=? AND EXISTS(
+        SELECT 1 FROM jobs WHERE session_id=? AND revision=? AND state IN ('pending','running'))""",
+        (sid, sid, revision),
+    )
 
 
 @router.put("/sessions/{sid}")
@@ -186,9 +203,15 @@ def moment(
             or not image.endswith(b"\xff\xd9")
         ):
             raise HTTPException(422, "Expected a JPEG of at most 2 MiB")
-    checksum = digest(
-        canonical([body.at_ms, body.text, body.bookmarked, digest(image)]).encode()
-    )
+    identity = [body.at_ms, body.text, body.bookmarked, digest(image)]
+    if body.bookmark_id is not None:
+        if not (body.bookmarked and image) or str(body.bookmark_id) == mid:
+            raise HTTPException(
+                422,
+                "A bookmark frame must be a bookmarked image with a separate marker",
+            )
+        identity.append(str(body.bookmark_id))
+    checksum = digest(canonical(identity).encode())
     store = request.app.state.store
     with store.connect(write=True) as db:
         session = session_for(db, user["id"], sid)
@@ -204,6 +227,12 @@ def moment(
                 "INSERT INTO moments VALUES(?,?,?,?,?,?,?)",
                 (mid, sid, body.at_ms, body.text, body.bookmarked, asset, checksum),
             )
+            if body.bookmark_id is not None:
+                # Devices can deliver the frame before the marker. Resolve the two within this session.
+                db.execute(
+                    "INSERT INTO bookmark_frames VALUES(?,?,?)",
+                    (sid, mid, str(body.bookmark_id)),
+                )
             db.execute(
                 "INSERT INTO evidence VALUES(?,?,'screen','screen',?,?,?,?,NULL,?)",
                 (
@@ -211,7 +240,9 @@ def moment(
                     sid,
                     body.at_ms,
                     body.at_ms,
-                    "Bookmarked screen" if body.bookmarked else "Screen",
+                    ("Bookmarked screen" if image else "Bookmark")
+                    if body.bookmarked
+                    else "Screen",
                     body.text,
                     mid,
                 ),
@@ -284,6 +315,57 @@ def audio(sid: UUID, track: str, seq: int, request: Request, user=Depends(princi
         "SELECT asset,mime FROM chunks WHERE session_id=? AND track=? AND seq=?",
         (track, seq),
     )
+
+
+@router.get("/sessions/{sid}/evidence/{eid}/audio")
+def evidence_audio(sid: UUID, eid: UUID, request: Request, user=Depends(principal)):
+    """Replay the exact immutable source frames recognized for this evidence."""
+    store = request.app.state.store
+    sid, eid = str(sid), str(eid)
+    with store.connect() as db:
+        session_for(db, user["id"], sid)
+        evidence = db.execute(
+            "SELECT track FROM evidence WHERE id=? AND session_id=? AND kind='speech'",
+            (eid, sid),
+        ).fetchone()
+        if not evidence:
+            raise HTTPException(404, "Audio evidence unavailable")
+        rows = db.execute(
+            """SELECT a.*,c.session_id,c.track,c.start_ms,c.end_ms,c.mime,c.asset,c.digest
+            FROM evidence_audio a LEFT JOIN chunks c ON c.session_id=? AND c.track=? AND c.seq=a.seq
+            WHERE a.evidence_id=? ORDER BY a.seq""",
+            (sid, evidence["track"], eid),
+        ).fetchall()
+        if not rows:
+            raise HTTPException(404, "Audio source map unavailable")
+    chunks, spans = [], []
+    try:
+        for row in rows:
+            if not row["asset"]:
+                raise ValueError("Expired source")
+            data = store.asset_path(row["asset"]).read_bytes()
+            if digest(data) != row["digest"]:
+                raise ValueError("Changed source")
+            chunks.append(
+                AudioChunk(
+                    sid,
+                    row["track"],
+                    row["seq"],
+                    row["start_ms"],
+                    row["end_ms"],
+                    row["mime"],
+                    data,
+                )
+            )
+            spans.append(
+                AudioSpan(
+                    sid, row["track"], row["seq"], row["start_frame"], row["end_frame"]
+                )
+            )
+        data, mime = render_spans(chunks, spans)
+    except (OSError, ValueError, KeyError) as exc:
+        raise HTTPException(410, "Original audio evidence unavailable") from exc
+    return Response(data, media_type=mime)
 
 
 @router.get("/sessions/{sid}/images/{mid}")

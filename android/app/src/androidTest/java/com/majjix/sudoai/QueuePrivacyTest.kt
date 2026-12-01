@@ -54,6 +54,195 @@ class QueuePrivacyTest {
             }
         }
 
+    @Test
+    fun holdCommitsWhileRequestWaitsAndPreventsNextChunkAndFinalize() = fixture { store, _, dirs ->
+        val dir = store.create("Blocked synthetic request").also(dirs::add)
+        store.chunk(dir, "mic", 0, 100, AudioBytes.wav(ByteArray(3200)))
+        store.close(dir, 100)
+        val started = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val requests = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val failure = java.util.concurrent.atomic.AtomicReference<Throwable?>()
+        val uploader = Thread {
+            try {
+                store.sync { _, path, _, _, _ ->
+                    requests.add(path)
+                    started.countDown()
+                    check(release.await(10, java.util.concurrent.TimeUnit.SECONDS))
+                    "{}"
+                }
+            } catch (e: Throwable) {
+                failure.set(e)
+            }
+        }
+        uploader.start()
+        try {
+            assertTrue(started.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            val held = java.util.concurrent.CountDownLatch(1)
+            store.controlExecutor.execute {
+                try {
+                    store.holdUpload(dir)
+                } finally {
+                    held.countDown()
+                }
+            }
+            assertTrue(
+                "Hold must not wait for the response",
+                held.await(5, java.util.concurrent.TimeUnit.SECONDS),
+            )
+            assertTrue(store.manifest(dir).getBoolean("upload_held"))
+        } finally {
+            release.countDown()
+            uploader.join(10000)
+        }
+        assertFalse(uploader.isAlive)
+        failure.get()?.let { throw AssertionError(it) }
+        assertEquals(1, requests.size)
+        assertTrue(store.manifest(dir).getBoolean("upload_held"))
+        assertFalse(store.manifest(dir).getBoolean("uploaded"))
+        assertTrue(dir.listFiles()!!.any { it.extension == "job" })
+        store.sync { _, _, _, _, _ ->
+            fail("Held session started another request")
+            "{}"
+        }
+        store.resumeUpload(dir)
+        store.sync { _, _, _, _, _ -> "{}" }
+        assertTrue(store.manifest(dir).getBoolean("uploaded"))
+    }
+
+    @Test
+    fun holdDuringImportRetainsHeldStateWhenAdmittedResponseCommits() = fixture { store, _, dirs ->
+        val dir = File(store.root, uuid()).apply { mkdirs() }.also(dirs::add)
+        File(dir, "source-import").writeText("WEBVTT\n\n00:00.000 --> 00:01.000\nInvented words")
+        store.queueImport(dir, "invented.vtt", "text/vtt")
+        val canonical = uuid()
+        var requests = 0
+        store.sync { _, path, _, _, _ ->
+            assertEquals("/api/v1/import", path)
+            requests++
+            store.holdUpload(dir)
+            JSONObject().put("id", canonical).toString()
+        }
+        assertEquals(1, requests)
+        val m = store.manifest(dir)
+        assertTrue(m.getBoolean("upload_held"))
+        assertTrue(m.getBoolean("uploaded"))
+        assertEquals(canonical, m.getString("canonical_id"))
+    }
+
+    @Test
+    fun schedulerStopAccountAndTokenChangesPreventLaterAdmissions() =
+        fixture { store, owner, dirs ->
+            for (kind in listOf("stop", "owner", "token", "origin")) {
+                store.vault.put("owner", owner)
+                store.vault.put("token", "synthetic-offline-token")
+                val dir = store.create("Synthetic $kind").also(dirs::add)
+                store.close(dir, 0)
+                var stopped = false
+                var requests = 0
+                store.sync(
+                    canContinue = { !stopped },
+                    send = { _, _, _, _, _ ->
+                        requests++
+                        when (kind) {
+                            "stop" -> stopped = true
+                            "owner" -> store.vault.put("owner", "other-fixture-owner")
+                            "token" -> store.vault.put("token", "replacement-fixture-token")
+                            "origin" -> {
+                                store.vault.clear()
+                                store.base = "https://another.invalid"
+                                store.vault.put("owner", owner)
+                                store.vault.put("token", "synthetic-offline-token")
+                            }
+                        }
+                        "{}"
+                    },
+                )
+                assertEquals(kind, 1, requests)
+                assertFalse(store.manifest(dir).getBoolean("uploaded"))
+                store.vault.clear()
+                store.base = "https://127.0.0.1:1"
+                // Keep earlier pending sessions excluded from the next case.
+                store.vault.put("owner", owner)
+                store.holdUpload(dir)
+            }
+        }
+
+    @Test
+    fun canonicalAcknowledgedImportRecoversWithoutDuplicateRequest() = fixture { store, _, dirs ->
+        val dir = File(store.root, uuid()).apply { mkdirs() }.also(dirs::add)
+        File(dir, "source-import").writeText("Invented words")
+        store.queueImport(dir, "invented.vtt", "text/vtt")
+        val canonical = uuid()
+        store.sync { _, _, _, _, _ -> JSONObject().put("id", canonical).toString() }
+        atomic(File(dir, "session.json"), store.manifest(dir).put("uploaded", false).toString())
+        store.sync { _, _, _, _, _ ->
+            fail("Canonical import must not be sent twice")
+            "{}"
+        }
+        assertTrue(store.manifest(dir).getBoolean("uploaded"))
+        assertEquals(canonical, store.manifest(dir).getString("canonical_id"))
+    }
+
+    @Test
+    fun failedHoldWriteBlocksAdmissionUntilExplicitSuccessfulHoldAndResume() =
+        fixture { store, _, dirs ->
+            val dir = store.create("Synthetic disk failure").also(dirs::add)
+            store.close(dir, 0)
+            val obstruction = File(dir, "session.json.tmp").apply { mkdirs() }
+            assertThrows(Exception::class.java) { store.holdUpload(dir) }
+            obstruction.delete()
+            store.sync { _, _, _, _, _ ->
+                fail("Failed Hold must fail closed")
+                "{}"
+            }
+            assertFalse(store.manifest(dir).getBoolean("uploaded"))
+            store.holdUpload(dir)
+            store.resumeUpload(dir)
+            store.sync { _, _, _, _, _ -> "{}" }
+            assertTrue(store.manifest(dir).getBoolean("uploaded"))
+        }
+
+    @Test
+    fun concurrentCloseDoesNotFinalizeUntilNewJobsAreAcknowledged() = fixture { store, _, dirs ->
+        val dir = store.create("Synthetic concurrent close").also(dirs::add)
+        var requests = 0
+        store.sync { _, path, _, _, _ ->
+            requests++
+            assertFalse(path.endsWith("/finalize"))
+            store.chunk(dir, "mic", 0, 100, AudioBytes.wav(ByteArray(3200)))
+            store.close(dir, 100)
+            "{}"
+        }
+        assertEquals(1, requests)
+        assertFalse(store.manifest(dir).getBoolean("uploaded"))
+        val paths = mutableListOf<String>()
+        store.sync { _, path, _, _, _ ->
+            paths.add(path)
+            "{}"
+        }
+        assertEquals(2, paths.size)
+        assertTrue(paths.last().endsWith("/finalize"))
+        assertTrue(store.manifest(dir).getBoolean("uploaded"))
+    }
+
+    @Test
+    fun serverDeletionOfAdmittedRequestPreservesHeldBytesUntilResume() = fixture { store, _, dirs ->
+        val dir = store.create("Synthetic server deletion").also(dirs::add)
+        store.close(dir, 0)
+        store.sync { _, _, _, _, _ ->
+            store.holdUpload(dir)
+            throw ServerResponseException(410)
+        }
+        assertFalse(store.manifest(dir).optBoolean("deleted"))
+        assertTrue(store.manifest(dir).getBoolean("upload_held"))
+        assertTrue(dir.listFiles()!!.any { it.extension == "bin" })
+        store.resumeUpload(dir)
+        store.sync { _, _, _, _, _ -> throw ServerResponseException(410) }
+        assertTrue(store.manifest(dir).getBoolean("deleted"))
+        assertTrue(dir.listFiles()!!.all { it.name == "session.json" })
+    }
+
     private fun fixture(test: (Store, String, MutableList<File>) -> Unit) {
         val store = Store.get(InstrumentationRegistry.getInstrumentation().targetContext)
         store.vault.clear()

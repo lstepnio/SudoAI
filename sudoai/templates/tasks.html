@@ -1,0 +1,26 @@
+{% macro task_editor(item, sid) %}
+    {% if item.user_edited %}
+        <p><strong>Your edit</strong> · User-entered task details are not transcript evidence.</p>
+        <p>Original cited action: {{ item.original_text }}</p>
+        {% if item.original_owner or item.original_due %}<p>Original details: {{ [item.original_owner,item.original_due]|select|join(' · ') }}</p>{% endif %}
+    {% endif %}
+    <details>
+        <summary>Edit action item</summary>
+        <form class="task-edit" data-session="{{ sid }}" data-task="{{ item.task_id }}">
+            <label>Task text <input name="text" required maxlength="500" value="{{ item.text }}"></label>
+            <label>Owner <input name="owner" maxlength="120" value="{{ item.owner or '' }}"></label>
+            <label>Due <input name="due" maxlength="120" value="{{ item.due or '' }}"></label>
+            <p>Your edits are saved separately from the original cited action.</p>
+            <button type="submit">Save my edit</button>
+            <p class="task-status" role="status"></p>
+        </form>
+    </details>
+    <details>
+        <summary>Export to Todoist</summary>
+        <p>Opens a prefilled draft in the installed Todoist app. Review and press Add in Todoist to create it. Owner and due are notes to review, not an assignment or scheduled date. Completion does not sync. Repeating this can create duplicates.</p>
+        <p>SudoAI is not created by, affiliated with, or supported by Todoist.</p>
+        <a class="task-export" href="{{ item.todoist_links.desktop }}" rel="noreferrer">Review in Todoist desktop</a>
+        <a class="task-export" href="{{ item.todoist_links.mobile }}" rel="noreferrer">Review in Todoist mobile</a>
+        <p class="task-export-status" role="status"></p>
+    </details>
+{% endmacro %}

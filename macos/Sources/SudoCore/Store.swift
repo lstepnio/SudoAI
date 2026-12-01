@@ -24,7 +24,11 @@ public struct Session: Codable, Identifiable {
   public var started: Date
   public var duration: Int = 0
   public var finalized: Bool = false
+  public var recovered: Bool? = nil
   public var retired: Bool? = nil
+  public var uploadHeld: Bool? = nil
+  public var isUploadHeld: Bool { uploadHeld != false }
+  public var liveTranscription: Bool? = nil
   public var uploads: [Upload] = []
   public var counts: [String: Int] = [:]
   public var pending: Int { uploads.filter { !$0.acknowledged }.count }
@@ -39,7 +43,7 @@ public struct OpenChunk: Codable {
   var samples: Int
   var file: String
 }
-public enum StoreError: Error { case missingSession, closedSession, invalidAudio }
+public enum StoreError: Error { case missingSession, closedSession, invalidAudio, uploadHoldUnavailable }
 public final class CaptureStore: @unchecked Sendable {
   public let root: URL
   private let lock = NSRecursiveLock()
@@ -78,7 +82,7 @@ public final class CaptureStore: @unchecked Sendable {
       try gap(
         s.id, track: "mic", start: end, end: end,
         reason: "Application interrupted; only durable samples recovered")
-      try finish(s.id, duration: end)
+      try finish(s.id, duration: end, recovered: true)
     }
   }
   public func history() -> [Session] {
@@ -89,10 +93,36 @@ public final class CaptureStore: @unchecked Sendable {
   public func history(owner: String, server: String) -> [Session] {
     history().filter { $0.owner == owner && $0.server == server }
   }
+  /// A hold prevents future requests. Requests already in flight cannot be recalled.
+  public func setUploadHeld(_ id: UUID, held: Bool, owner: String, server: String) throws {
+    lock.lock()
+    defer { lock.unlock() }
+    let i = try index(id)
+    guard sessions[i].owner == owner, sessions[i].server == server,
+      sessions[i].finalized, sessions[i].retired != true, sessions[i].pending > 0,
+      !active.values.contains(where: { $0.session == id })
+    else { throw StoreError.uploadHoldUnavailable }
+    let previous = sessions[i].uploadHeld
+    sessions[i].uploadHeld = held
+    do { try persistIndex() } catch {
+      // A failed Hold still blocks this process. A failed Resume keeps the previous Hold.
+      if !held { sessions[i].uploadHeld = previous }
+      throw error
+    }
+  }
+  public func uploadAllowed(_ id: UUID, owner: String, server: String) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    guard let s = sessions.first(where: { $0.id == id }) else { return false }
+    return s.owner == owner && s.server == server && s.retired != true && !s.isUploadHeld
+  }
   private func persist() throws {
+    try persistIndex()
+    try checkpoint(force: true)
+  }
+  private func persistIndex() throws {
     try encoder.encode(sessions).write(
       to: root.appendingPathComponent("index.json"), options: .atomic)
-    try checkpoint(force: true)
   }
   private func checkpoint(force: Bool = false) throws {
     let now = ProcessInfo.processInfo.systemUptime
@@ -125,10 +155,11 @@ public final class CaptureStore: @unchecked Sendable {
   private func json(_ value: [String: Any]) throws -> Data {
     try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys])
   }
-  public func begin(owner: String, server: String, title: String) throws -> UUID {
+  public func begin(owner: String, server: String, title: String, holdUploads: Bool = false, liveTranscription: Bool = false, separateSpeakers: Bool = false, voiceProfiles: [String] = []) throws -> UUID {
     lock.lock()
     defer { lock.unlock() }
-    let s = Session(id: UUID(), owner: owner, server: server, title: title, started: Date())
+    guard !liveTranscription || !holdUploads else { throw StoreError.uploadHoldUnavailable }
+    let s = Session(id: UUID(), owner: owner, server: server, title: title, started: Date(), uploadHeld: holdUploads, liveTranscription: liveTranscription)
     sessions.append(s)
     try enqueue(
       s.id, path: "/api/v1/sessions/\(s.id)",
@@ -136,6 +167,11 @@ public final class CaptureStore: @unchecked Sendable {
         "title": title, "started_at": ISO8601DateFormatter().string(from: s.started),
         "device": "macos",
       ]))
+    if liveTranscription {
+      try enqueue(s.id, path: "/api/v1/sessions/\(s.id)/live", data: json([
+        "enabled": true, "consent": true, "held": false, "diarize": separateSpeakers, "profiles": voiceProfiles,
+      ]))
+    }
     return s.id
   }
   public func moment(_ id: UUID, at: Int, text: String, bookmark: Bool, jpeg: Data? = nil) throws {
@@ -232,6 +268,12 @@ public final class CaptureStore: @unchecked Sendable {
         sessions[i].uploads.append(
           Upload(method: "PUT", path: path, file: c.file, mime: "audio/wav"))
       }
+      if sessions[i].liveTranscription == true {
+        let previewPath = "/api/v1/sessions/\(c.session)/live/\(c.track)/\(c.sequence)"
+        if !sessions[i].uploads.contains(where: { $0.path == previewPath }) {
+          try enqueue(c.session, method: "POST", path: previewPath, data: Data("{}".utf8))
+        }
+      }
       sessions[i].counts[c.track] = c.sequence + 1
     }
     active.removeValue(forKey: key)
@@ -245,7 +287,7 @@ public final class CaptureStore: @unchecked Sendable {
       try seal(key)
     }
   }
-  public func finish(_ id: UUID, duration: Int) throws {
+  public func finish(_ id: UUID, duration: Int, recovered: Bool = false) throws {
     lock.lock()
     defer { lock.unlock() }
     let i = try index(id)
@@ -254,6 +296,7 @@ public final class CaptureStore: @unchecked Sendable {
     let finalDuration = max(duration, sessions[i].duration)
     let data = try json(["duration_ms": finalDuration, "tracks": sessions[i].counts])
     sessions[i].duration = finalDuration
+    if recovered { sessions[i].recovered = true }
     sessions[i].finalized = true
     // The final queue item and closed state must share one atomic index write.
     try enqueue(id, method: "POST", path: "/api/v1/sessions/\(id)/finalize", data: data)
@@ -272,9 +315,11 @@ public final class CaptureStore: @unchecked Sendable {
         at: root.appendingPathComponent(sessions[i].uploads[j].file))
     }
   }
-  public func retire(_ id: UUID) throws {
+  public func retireIfUploadAllowed(_ id: UUID, owner: String, server: String) throws {
     lock.lock()
     defer { lock.unlock() }
+    // A response can arrive after the user has put this session on Hold.
+    guard uploadAllowed(id, owner: owner, server: server) else { return }
     let i = try index(id)
     try flush(id)
     sessions[i].retired = true

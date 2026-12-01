@@ -66,6 +66,12 @@ class LocalServerContractTest {
             assertTrue(store.manifest(capture).getBoolean("uploaded"))
             assertFalse(capture.listFiles()!!.any { it.extension in listOf("job", "bin") })
             val meeting = JSONObject(store.request("GET", "/api/v1/sessions/${capture.name}"))
+            assertEquals(
+                meeting.getString("state"),
+                store
+                    .meetingStates("synthetic-android-contract", endpoint, listOf(capture.name))[
+                        capture.name],
+            )
             assertEquals(100, meeting.getLong("duration_ms"))
             assertEquals(1, meeting.getJSONArray("gaps").length())
             val screen = meeting.getJSONArray("evidence").getJSONObject(0)

@@ -54,13 +54,22 @@ final class AudioInput {
   private var generation = 0
   private let stateLock = NSLock()
   private let queue = DispatchQueue(label: "com.majjix.sudoai.mic")
-  var receive: (([Int16], Int) -> Void)?
-  func start(device: AudioObjectID?) async throws {
-    stop()
-    let requested = stateLock.withLock { generation }
-    let allowed = await AVCaptureDevice.requestAccess(for: .audio)
+  var receive: (([Int16], Int, Double) -> Void)?
+  /// Reserve synchronously before the caller yields to asynchronous permission
+  /// work. Stop can then cancel even a start whose async body has not run yet.
+  func prepareStart() -> Int {
+    reset()
+  }
+  func start(
+    device: AudioObjectID?, request: Int,
+    authorize: () async -> Bool = { await AVCaptureDevice.requestAccess(for: .audio) }
+  ) async throws {
     try stateLock.withLock {
-      guard requested == generation else { throw AppError.message("Microphone start cancelled") }
+      guard request == generation else { throw AppError.message("Microphone start cancelled") }
+    }
+    let allowed = await authorize()
+    try stateLock.withLock {
+      guard request == generation else { throw AppError.message("Microphone start cancelled") }
       guard allowed else { throw AppError.message("Microphone permission blocked") }
       let e = AVAudioEngine()
       let node = e.inputNode
@@ -77,6 +86,7 @@ final class AudioInput {
         throw AppError.message("Microphone unavailable")
       }
       node.installTap(onBus: 0, bufferSize: 2048, format: format) { [weak self] buffer, _ in
+        let endedAt = ProcessInfo.processInfo.systemUptime
         guard let self, let floats = buffer.floatChannelData else { return }
         let n = Int(buffer.frameLength)
         let channels = Int(buffer.format.channelCount)
@@ -88,20 +98,25 @@ final class AudioInput {
           mono[i] = Int16(value * 32767)
         }
         let rate = Int(buffer.format.sampleRate)
-        self.queue.async { self.receive?(mono, rate) }
+        self.queue.async { self.receive?(mono, rate, endedAt) }
       }
       try e.start()
       engine = e
     }
   }
   func stop() {
-    stateLock.withLock {
+    _ = reset()
+  }
+  private func reset() -> Int {
+    let request = stateLock.withLock {
       generation += 1
       engine?.inputNode.removeTap(onBus: 0)
       engine?.stop()
       engine = nil
+      return generation
     }
     queue.sync {}
+    return request
   }
   deinit { stop() }
 }

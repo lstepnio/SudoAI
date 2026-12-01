@@ -242,6 +242,31 @@ def import_file(
                 "UPDATE sessions SET duration_ms=max(duration_ms,?),manifest=coalesce(manifest,?),revision=revision+1,summary=NULL,processed_at=NULL WHERE id=?",
                 (duration, new_manifest, sid),
             )
+            completed_tracks = {
+                r[0]
+                for r in db.execute(
+                    """SELECT track FROM jobs WHERE session_id=? AND kind='speech'
+                    AND revision=(SELECT revision-1 FROM sessions WHERE id=?)
+                    GROUP BY track HAVING sum(state!='done')=0""",
+                    (sid, sid),
+                )
+            }
+            if not db.execute(
+                "SELECT 1 FROM imports WHERE session_id=? AND kind='vtt'", (sid,)
+            ).fetchone():
+                # An attachment changes the processing revision. Completed tracks
+                # stay intact; partial track checkpoints restart consistently.
+                for (track,) in list(
+                    db.execute(
+                        "SELECT DISTINCT track FROM evidence WHERE session_id=? AND kind='speech'",
+                        (sid,),
+                    )
+                ):
+                    if track not in completed_tracks:
+                        db.execute(
+                            "DELETE FROM evidence WHERE session_id=? AND kind='speech' AND track=?",
+                            (sid, track),
+                        )
             db.execute("DELETE FROM jobs WHERE session_id=?", (sid,))
-            queue_processing(db, sid)
+            queue_processing(db, sid, skip_speech_tracks=completed_tracks)
     return {"id": sid, "duplicate": False}

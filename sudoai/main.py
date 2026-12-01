@@ -7,7 +7,7 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import auth, capture, importer, web
+from . import auth, capture, importer, tasks, web
 from .ai import OpenAI, Worker
 from .config import Settings
 from .db import Store
@@ -107,6 +107,7 @@ def create_app(settings=None, provider=None):
     app.include_router(capture.router)
     app.include_router(importer.router)
     app.include_router(web.router)
+    app.include_router(tasks.router)
     app.mount(
         "/static",
         StaticFiles(directory=str(Path(__file__).with_name("static"))),

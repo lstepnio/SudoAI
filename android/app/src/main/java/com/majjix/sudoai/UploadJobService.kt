@@ -19,19 +19,20 @@ fun scheduleUploads(context: Context) {
 }
 
 class UploadJobService : JobService() {
-    @Volatile private var cancelled = false
+    private var cancellation = java.util.concurrent.atomic.AtomicBoolean(false)
 
     override fun onStartJob(params: JobParameters): Boolean {
-        cancelled = false
+        val stopped = java.util.concurrent.atomic.AtomicBoolean(false)
+        cancellation = stopped
         Store.get(this).executor.execute {
-            val result = runCatching { Store.get(this).sync() }
-            if (!cancelled) jobFinished(params, result.isFailure)
+            val result = runCatching { Store.get(this).sync(canContinue = { !stopped.get() }) }
+            if (!stopped.get()) jobFinished(params, result.isFailure)
         }
         return true
     }
 
     override fun onStopJob(params: JobParameters): Boolean {
-        cancelled = true
+        cancellation.set(true)
         return true
     }
 }

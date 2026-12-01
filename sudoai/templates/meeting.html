@@ -1,29 +1,54 @@
 {% extends "base.html" %}
-{% from "forms.html" import askform,importform,refs %}
+{% from "forms.html" import askform,importform,sources,state_badge %}
+{% from "tasks.html" import task_editor %}
 {% block title %}{{ m.title }}{% endblock %}
 {% block main %}
+    <script src="/static/tasks.js" defer></script>
+    <script src="/static/voices.js" defer></script>
     <section class="intro">
         <a class="back" href="/">← Meeting library</a>
         <h1>{{ m.title }}</h1>
-        <div class="meta">{{ m.started_at[:10] }} · {{ m.duration_ms|clock }} · {{ m.device }} · {{ m.state }}</div>
+        <div class="meta">{{ m.started_at|library_date }} · {{ m.duration_ms|clock }} · {{ {"macos":"Mac","android":"Android","import":"Import"}.get(m.device,m.device) }} &nbsp; {{ state_badge(m.state) }}</div>
         <div class="tools">
             <button id="open-import">Attach transcript or audio</button>
             <a class="button" href="/api/v1/sessions/{{ m.id }}/export">Export Markdown</a>
-            <button id="delete" data-session="{{ m.id }}">Delete</button>
         </div>
     </section>
-    {% if m.error %}
-        <div class="alert">{{ m.error }} {% if m.state=="failed" %}
+    <nav class="jump" aria-label="Meeting sections">
+        <a href="#summary">Meeting brief</a><a href="#transcript">Transcript</a>{% if m.evidence|selectattr("bookmarked")|list %}<a href="#bookmarks">Bookmarks</a>{% endif %}<a href="#moments">Screen moments</a><a href="#questions">Ask</a>
+    </nav>
+    {% if m.state == "processing" %}
+        <p class="alert" role="status">Upload received. The service is preparing this meeting.{% if m.processing.total %} {{ m.processing.completed }} of {{ m.processing.total }} processing steps complete.{% endif %} <a href="">Refresh status</a></p>
+    {% elif m.state == "capturing" %}
+        <p class="alert">Waiting for the recording device to finish uploading.</p>
+    {% endif %}
+    {% if m.error or m.state == "failed" %}
+        <div class="alert">{{ m.error or "Processing needs attention." }} {% if m.state=="failed" %}
             <button id="retry" data-session="{{ m.id }}">Retry processing</button>
     {% endif %}
     </div>
 {% endif %}
 <div class="columns">
     <section>
+        <section id="summary" class="panel">
+            <h2>Meeting brief</h2>
+            {% if not (m.summary.decisions or m.summary.actions or m.summary.highlights) %}
+                {% set speech = m.evidence|rejectattr('kind','equalto','screen')|first %}
+                {% set first = speech or m.evidence|first %}
+                {% if first %}
+                    <div class="excerpt">
+                        <h3>From the recording</h3>
+                        <blockquote>
+                            {{ first.text|truncate(420) }}
+                        </blockquote>
+                        <a href="#e-{{ first.id }}">{{ first.speaker }} · {{ first.start_ms|clock }} ↗</a>
+                    </div>
+            {% else %}<p class="empty">{{ 'The brief will appear here when processing finishes.' if m.state == 'processing' else 'No summary or excerpts available.' }}</p>{% endif %}
+        {% endif %}
         {% for key,label in [('decisions','Decisions'),('actions','Action items'),('highlights','Highlights')] %}
             {% if m.summary[key] %}
-                <section class="panel">
-                    <h2>{{ label }}</h2>
+                <section class="summary-group {{ 'decision' if key=='decisions' else '' }}">
+                    <h3>{{ label }}</h3>
                     {% for item in m.summary[key] %}
                         <article class="entry">
                             {% if key=="actions" %}
@@ -36,16 +61,36 @@
                     {% else %}{{ item.text }}{% endif %}
                     {% if item.owner or item.due %}
                         <p>{{ [item.owner,item.due]|select|join(" · ") }}</p>
-                    {% endif %} {{ refs(item.references) }}</article>
+                    {% endif %} {{ sources(item.references, m.speakers) }}{% if key=="actions" %}{{ task_editor(item, m.id) }}{% endif %}</article>
             {% endfor %}
                 </section>
             {% endif %}
         {% endfor %}
-        <section class="panel">
-            <h2>Timeline</h2>
-            {% for e in m.evidence %}
-                <article class="entry timeline" id="e-{{ e.id }}">
-                    <small>{{ e.start_ms|clock }} · {{ e.speaker }}</small>
+    </section>
+    {% set bookmarks = m.evidence|selectattr("bookmarked")|rejectattr("bookmark_evidence_id")|list %}
+    {% if bookmarks %}
+        <section class="panel" id="bookmarks">
+            <h2>Bookmarks</h2>
+            {% for mark in bookmarks %}
+                <article class="bookmark-row" {% if mark.text_bookmark %}id="e-{{ mark.id }}" tabindex="-1"{% endif %}>
+                    <time>{{ mark.start_ms|clock }}</time>
+                    <div>
+                        {% if mark.text_bookmark %}{{ mark.text }}{% else %}<a href="#e-{{ mark.id }}">{{ mark.text|truncate(120) }}</a>{% endif %}
+                        {% if m.bookmark_frames.get(mark.id) %}<a href="#e-{{ m.bookmark_frames[mark.id] }}">See accompanying screen moment</a>{% endif %}
+                    </div>
+                </article>
+            {% endfor %}
+        </section>
+    {% endif %}
+    {% for anchor,heading,is_screen in [('transcript','Transcript',false),('moments','Screen moments',true)] %}
+        <section class="panel" id="{{ anchor }}">
+            <h2>{{ heading }}</h2>
+            {% if is_screen and m.evidence|selectattr('kind','equalto','screen')|rejectattr('text_bookmark')|list %}
+                <p class="meta">Screen text stays searchable. Images expire seven days after processing unless bookmarked.</p>
+            {% endif %}
+            {% for e in m.evidence if not e.text_bookmark and (e.kind == 'screen') == is_screen %}
+                <article class="entry timeline" id="e-{{ e.id }}" tabindex="-1">
+                    <small><time>{{ e.start_ms|clock }}</time> · {{ e.speaker }}{% if e.bookmarked %} · Bookmarked{% endif %}</small>
                     <p>{{ e.text }}</p>
                     {% if e.has_image %}
                         <a href="/api/v1/sessions/{{ m.id }}/images/{{ e.moment_id }}">
@@ -57,44 +102,73 @@
                     {% if e.has_audio %}
                         <audio controls
                                preload="none"
-                               src="/api/v1/sessions/{{ m.id }}/audio/{{ e.track }}/{{ e.chunk_seq }}">
+                               src="{% if e.has_audio_spans %}/api/v1/sessions/{{ m.id }}/evidence/{{ e.id }}/audio{% else %}/api/v1/sessions/{{ m.id }}/audio/{{ e.track }}/{{ e.chunk_seq }}{% endif %}">
                         </audio>
+                    {% elif not is_screen and (e.has_audio_spans or e.chunk_seq is not none) %}
+                        <small>Original audio is no longer available. The transcript is still saved.</small>
                     {% endif %}
                 </article>
             {% else %}
                 <p class="empty">
-                    {% if m.state=="processing" %}Processing your recording. Refresh to see the transcript.{% else %}No transcript or screen text is available yet.{% endif %}
+                    {{ "No screen moments in this meeting." if is_screen else "No transcript available yet." }}
                 </p>
             {% endfor %}
         </section>
+    {% endfor %}
+    <details class="advanced"><summary>Live preview and voice profiles</summary>{% include "voices.html" %}</details>
+</section>
+<aside>
+    <div id="questions">{{ askform(m.id) }}</div>
+    <section class="panel">
+        <h2>Project</h2>
+        {% if projects %}
+            <form class="project-membership" data-session="{{ m.id }}">
+                <label for="meeting-project">Group this meeting</label>
+                <select id="meeting-project" name="project">
+                    <option value="">No project</option>
+                    {% for project in projects %}
+                        <option value="{{ project.id }}"
+                                {% if project.id == project_id %}selected{% endif %}>{{ project.name }}</option>
+                    {% endfor %}
+                </select>
+                <button type="submit">Save project</button>
+            </form>
+            {% if project_id %}<a href="/projects/{{ project_id }}">Open project</a>{% endif %}
+        {% else %}
+            <a href="/projects">Create a project</a>
+        {% endif %}
     </section>
-    <aside>
-        {{ askform(m.id) }}
-        {% if m.gaps %}
-            <section class="panel">
-                <h2>Capture gaps</h2>
-                {% for g in m.gaps %}
-                    <p>
-                        {{ g.start_ms|clock }} to {{ g.end_ms|clock }} · {{ g.track }}
-                        <br>
-                        {{ g.reason }}
-                    </p>
-                {% endfor %}
-            </section>
-        {% endif %}
-        {% if m.usage %}
-            <section class="panel">
-                <h2>AI usage</h2>
-                {% for u in m.usage %}
-                    <p>
-                        <strong>{{ u.operation|capitalize }}</strong>
-                        <br>
-                        <small>{{ u.model }} · {% if u.operation=="transcribe" %}{{ u.audio_ms|clock }} audio{% else %}{{ u.input_tokens + u.output_tokens }} tokens{% endif %}
-                        </small>
-                    </p>
-                {% endfor %}
-                <small>{{ m.retries }} job retries</small>
-            </section>
-        {% endif %}
-    </aside>
+    {% if m.gaps %}
+        <section class="panel">
+            <h2>Capture gaps</h2>
+            {% for g in m.gaps %}
+                <p>
+                    {{ g.start_ms|clock }} to {{ g.end_ms|clock }} · {{ g.track }}
+                    <br>
+                    {{ g.reason }}
+                </p>
+            {% endfor %}
+        </section>
+    {% endif %}
+    <details class="advanced panel">
+        <summary>Manage meeting</summary>
+        <p>Original audio and unbookmarked images are kept for seven days after processing. Transcripts, screen text and bookmarked images stay in the library until deletion.</p>
+        <p>Deleting removes this meeting, its media, and its searchable evidence from your library.</p>
+        <button class="danger" id="delete" data-session="{{ m.id }}">Delete meeting</button>
+    </details>
+    {% if m.usage %}
+        <section class="panel">
+            <h2>AI usage</h2>
+            {% for u in m.usage %}
+                <p>
+                    <strong>{{ 'Live transcript' if u.operation == 'live_transcribe' else u.operation|capitalize }}</strong>
+                    <br>
+                    <small>{{ u.model }} · {% if u.operation in ("transcribe", "live_transcribe") %}{{ u.audio_ms|clock }} audio{% else %}{{ u.input_tokens + u.output_tokens }} tokens{% endif %}
+                    </small>
+                </p>
+            {% endfor %}
+            <small>{{ m.retries }} job retries</small>
+        </section>
+    {% endif %}
+</aside>
 </div>{{ importform(m.id) }}{% endblock %}

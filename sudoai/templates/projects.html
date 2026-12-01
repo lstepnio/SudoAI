@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block title %}Projects{% endblock %}
+{% block main %}
+<section class="intro"><h1>Projects</h1></section>
+<div class="columns">
+    <section class="panel" aria-label="Your projects">
+        {% for project in projects %}
+            <a class="meeting-row" href="/projects/{{ project.id }}">
+                <strong>{{ project.name }}</strong>
+                <small>{{ project.meeting_count }} meeting{{ '' if project.meeting_count == 1 else 's' }}</small>
+            </a>
+        {% else %}
+            <p class="empty">Group related meetings to see their decisions and follow-ups together.</p>
+        {% endfor %}
+    </section>
+    <aside class="panel">
+        <h2>New project</h2>
+        <form class="create-project">
+            <label for="project-name">Project name</label>
+            <input id="project-name" name="name" maxlength="100" required>
+            <button class="primary" type="submit">Create project</button>
+        </form>
+    </aside>
+</div>
+{% endblock %}
