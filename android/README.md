@@ -41,7 +41,7 @@ Android Share or the document picker accepts `.vtt` transcripts and available `a
 
 ## Verification and limits
 
-See [QA.md](QA.md) and the [current qualification report](../qa/results/qualification-2026-11-25.md). Physical Pixel sign-in, scripted microphone facts, screen capture and pause/resume, offline screen payload recovery, and duplicate native VTT import passed bounded production checks. These do not establish real meeting accuracy, Pixel call contention, physical Omi interoperability, protected-app capture or long-session endurance. Six-hour wake-lock timeout and OS battery restrictions mean this is not qualified for unattended all-day recording. Acknowledged payloads are automatically removed; pending recordings can still fill storage, so monitor available space. Process death is covered by incremental files; sudden power loss may lose the current filesystem page-cache tail.
+See [QA.md](QA.md) for verification scope. Physical Pixel sign-in, scripted microphone facts, screen capture and pause/resume, offline screen payload recovery, and duplicate native VTT import passed bounded production checks. These do not establish real meeting accuracy, Pixel call contention, physical Omi interoperability, protected-app capture or long-session endurance. Six-hour wake-lock timeout and OS battery restrictions mean this is not qualified for unattended all-day recording. Acknowledged payloads are automatically removed; pending recordings can still fill storage, so monitor available space. Process death is covered by incremental files; sudden power loss may lose the current filesystem page-cache tail.
 
 ## Provenance
 
