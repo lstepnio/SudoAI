@@ -238,25 +238,38 @@ class OpenAI:
             and self.settings.text_model in {"gpt-5-mini", "gpt-5-mini-2025-08-07"}
             else {}
         )
-        response = await self.post(
-            "responses",
-            json={
-                "model": self.settings.text_model,
-                "store": False,
-                "instructions": instructions,
-                "input": canonical(payload),
-                "text": {
-                    "format": {
-                        "type": "json_schema",
-                        "name": name,
-                        "strict": True,
-                        "schema": schema,
-                    }
-                },
-                "max_output_tokens": 5000,
-                **reasoning,
+        request = {
+            "model": self.settings.text_model,
+            "store": False,
+            "instructions": instructions,
+            "input": canonical(payload),
+            "text": {
+                "format": {
+                    "type": "json_schema",
+                    "name": name,
+                    "strict": True,
+                    "schema": schema,
+                }
             },
-        )
+            "max_output_tokens": 5000,
+            **reasoning,
+        }
+        response = await self.post("responses", json=request)
+        recovery_usage = {}
+        if (
+            name == "meeting_summary"
+            and response.get("status") == "incomplete"
+            and (response.get("incomplete_details") or {}).get("reason")
+            == "max_output_tokens"
+        ):
+            recovery_usage = response.get("usage") or {}
+            request["max_output_tokens"] = 12000
+            response = await self.post("responses", json=request)
+        if response.get("status") == "incomplete":
+            reason = (response.get("incomplete_details") or {}).get("reason")
+            if reason == "max_output_tokens":
+                raise ProviderError("Model response reached its output limit")
+            raise ProviderError("Model returned an incomplete structured answer")
         parts = [
             part["text"]
             for entry in response.get("output", [])
@@ -271,7 +284,16 @@ class OpenAI:
             raise ProviderError(
                 "Model returned an incomplete structured answer"
             ) from exc
-        return result, response.get("usage", {})
+        usage = response.get("usage") or {}
+        if recovery_usage:
+            usage = {
+                **usage,
+                **{
+                    key: (usage.get(key) or 0) + (recovery_usage.get(key) or 0)
+                    for key in ("input_tokens", "output_tokens", "total_tokens")
+                },
+            }
+        return result, usage
 
 
 INSTRUCTIONS = (

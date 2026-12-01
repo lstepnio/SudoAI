@@ -234,6 +234,56 @@ class ClaimSupportTests(unittest.IsolatedAsyncioTestCase):
             [{"effort": "low"}, {"effort": "low"}, None, None],
         )
 
+    async def test_meeting_summary_recovers_from_output_limit(self):
+        budgets = []
+
+        def respond(request):
+            budgets.append(json.loads(request.content)["max_output_tokens"])
+            usage = {"input_tokens": 250, "output_tokens": 5000, "total_tokens": 5250}
+            if len(budgets) == 1:
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "incomplete",
+                        "incomplete_details": {"reason": "max_output_tokens"},
+                        "output": [
+                            {"content": [{"type": "output_text", "text": "{}"}]}
+                        ],
+                        "usage": usage,
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "status": "completed",
+                    "output": [
+                        {
+                            "content": [
+                                {"type": "output_text", "text": '{"actions": []}'}
+                            ]
+                        }
+                    ],
+                    "usage": {
+                        "input_tokens": 250,
+                        "output_tokens": 5100,
+                        "total_tokens": 5350,
+                    },
+                },
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            provider = OpenAI(
+                SimpleNamespace(text_model="gpt-5-mini", openai_key=lambda: "fixture"),
+                client,
+            )
+            result, usage = await provider.structured("meeting_summary", {}, "", [])
+
+        self.assertEqual(result, {"actions": []})
+        self.assertEqual(budgets, [5000, 12000])
+        self.assertEqual(
+            usage, {"input_tokens": 500, "output_tokens": 10100, "total_tokens": 10600}
+        )
+
     async def test_ask_returns_only_supported_claims_and_their_exact_references(self):
         provider = ScriptedProvider(self)
         result = await answer(
