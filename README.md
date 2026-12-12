@@ -67,3 +67,7 @@ python -m sudoai.manage revoke-user OWNER_ID
 ~~~
 
 A durable snapshot contains the SQLite library and bookmarked images. Restoring into a fresh directory verifies integrity and clears authentication tokens. Remove a departing pilot member's Authentik group membership and revoke their existing SudoAI tokens. Run these commands inside the existing project container or an equivalent local Python environment.
+
+### Container health
+
+The image checks HTTP 200 from the loopback /healthz endpoint every 30 seconds. The isolated Python probe skips site initialization, sends a GET and reads the status line. Verify both a successful check and rejection of a missing path when changing the probe. A Compose override takes precedence over the image default.
